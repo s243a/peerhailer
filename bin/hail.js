@@ -84,9 +84,15 @@ try {
 const [command, ...rest] = positional;
 const statePath = typeof flags.state === "string" ? flags.state : defaultStatePath();
 const stored = loadState(statePath, { log: (m) => process.stderr.write(`${m}\n`) });
-const identity = loadIdentity(defaultIdentityPath(statePath), {
-  log: (m) => process.stderr.write(`${m}\n`),
-});
+let identity;
+try {
+  identity = loadIdentity(defaultIdentityPath(statePath), {
+    log: (m) => process.stderr.write(`${m}\n`),
+    refuseNewIdentity: flags["refuse-new-identity"] === true,
+  });
+} catch (cause) {
+  fail(cause instanceof Error ? cause.message : String(cause));
+}
 
 const directory = createDirectory({
   ...stored,
@@ -324,7 +330,8 @@ async function readPassword(prompt) {
     for (const ch of chunk.toString()) {
       const code = ch.charCodeAt(0);
       if (code === 10 || code === 13 || code === 4) {
-        // Enter (\n / \r) or Ctrl-D: done.
+        // Enter (
+ / ) or Ctrl-D: done.
         process.stdin.setRawMode(false);
         process.stdin.pause();
         process.stderr.write("\n");
@@ -860,7 +867,7 @@ switch (command) {
     const routeObsDurability = makeSidecarDurability(routeObsPath, () => routedObservationStore.snapshot(), "downgrade-floor markers");
     const routedObservationStore = createRoutedObservationStore({
       initial: loadState(routeObsPath, { log: (m) => process.stderr.write(`${m}\n`) }).entries,
-      persist: persistSidecar(routeObsPath, "routed observation store", routeObsDurability),
+      persist: persistSidecar(routeObsPath, "routed observations", routeObsDurability),
     });
     // Recording has been live since M3a landed, so an upgraded daemon may already hold markers
     // and the floor flips behavior for existing sealed relationships at first armed start. Say
@@ -2042,6 +2049,7 @@ switch (command) {
         "    ... --debug [minutes]      open a diagnostics window that closes itself",
         "",
         "  --state <path>               use a different directory file",
+        "  --refuse-new-identity        fail if the identity file is missing (for established nodes)",
       ].join("\n"),
     );
 }
