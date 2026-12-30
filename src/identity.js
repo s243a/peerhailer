@@ -32,10 +32,11 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  randomUUID,
   sign,
   verify,
 } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { defaultStatePath } from "./state.js";
@@ -134,47 +135,169 @@ export function generateIdentity() {
 }
 
 /**
+ * Check that a persisted pair has the expected algorithm and that the private key
+ * actually derives the public key beside it. Parsing alone is not enough: a valid
+ * but mismatched pair would make the node publish one identity and sign as another.
+ *
+ * @param {unknown} publicPem
+ * @param {unknown} privatePem
+ * @param {"ed25519" | "x25519"} algorithm
+ * @param {string} label
+ */
+function validateKeyPair(publicPem, privatePem, algorithm, label) {
+  if (typeof publicPem !== "string" || typeof privatePem !== "string") {
+    throw new Error(`${label} public and private keys must be strings`);
+  }
+
+  let publicKey;
+  let privateKey;
+  try {
+    publicKey = createPublicKey(publicPem);
+    privateKey = createPrivateKey(privatePem);
+  } catch (cause) {
+    throw new Error(`${label} key material is malformed`, { cause });
+  }
+  if (publicKey.asymmetricKeyType !== algorithm || privateKey.asymmetricKeyType !== algorithm) {
+    throw new Error(`${label} keys must both be ${algorithm}`);
+  }
+
+  const published = publicKey.export({ type: "spki", format: "der" });
+  const derived = createPublicKey(privateKey).export({ type: "spki", format: "der" });
+  if (!published.equals(derived)) throw new Error(`${label} public and private keys do not match`);
+}
+
+/**
+ * Read and validate an existing identity. Null means only ENOENT; every other
+ * outcome is either a sound identity (possibly a legacy one) or a loud error.
+ *
+ * @param {string} path
+ */
+function readIdentity(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (cause) {
+    const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
+    if (code === "ENOENT") return null;
+    // Never overwrite a key we merely failed to read: a transient error must
+    // not become a new identity that every peer then rejects.
+    throw new Error(`[identity] could not read ${path}; refusing to replace it`, { cause });
+  }
+
+  let stored;
+  try {
+    stored = JSON.parse(text);
+  } catch (cause) {
+    throw new Error(`[identity] ${path} is malformed; refusing to replace it`, { cause });
+  }
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+    throw new Error(`[identity] ${path} is not an identity object; refusing to replace it`);
+  }
+
+  try {
+    validateKeyPair(stored.publicKey, stored.privateKey, "ed25519", "identity");
+    const hasSealPublic = stored.sealPublicKey !== undefined;
+    const hasSealPrivate = stored.sealPrivateKey !== undefined;
+    if (hasSealPublic !== hasSealPrivate) {
+      throw new Error("sealing public and private keys must either both be present or both be absent (legacy)");
+    }
+    if (hasSealPublic) {
+      validateKeyPair(stored.sealPublicKey, stored.sealPrivateKey, "x25519", "sealing");
+    }
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`[identity] ${path}: ${detail}; refusing to replace it`, { cause });
+  }
+  return stored;
+}
+
+/**
  * Load this machine's identity, generating one the first time.
  *
  * Generating on first use rather than asking: a key nobody has to think about
- * is a key that exists, and a setup step people skip protects nothing.
+ * is a key that exists, and a setup step people skip protects nothing. An
+ * established node can opt out of that convenience with `refuseNewIdentity`.
+ * Existing files are never replaced just because they are malformed or invalid.
  *
  * @param {string} [path]
- * @param {{log?: (message: string) => void}} [options]
+ * @param {{log?: (message: string) => void, refuseNewIdentity?: boolean}} [options]
  * @returns {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string, created: boolean}}
  */
-export function loadIdentity(path = defaultIdentityPath(), { log = () => {} } = {}) {
-  try {
-    const stored = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof stored?.publicKey === "string" && typeof stored?.privateKey === "string") {
-      let sealPublicKey = stored.sealPublicKey;
-      let sealPrivateKey = stored.sealPrivateKey;
-      if (typeof sealPublicKey !== "string" || typeof sealPrivateKey !== "string") {
-        // An identity created before sealing existed gains an X25519 sealing key,
-        // generated once and saved beside the signing key — the signing key, and so
-        // the machine's identity, is untouched.
-        const seal = generateSealKeyPair();
-        sealPublicKey = seal.publicKey;
-        sealPrivateKey = seal.privateKey;
-        saveIdentity({ ...stored, sealPublicKey, sealPrivateKey }, path);
-        log(`[identity] added an X25519 sealing key to ${fingerprint(stored.publicKey)}`);
-      }
-      return { publicKey: stored.publicKey, privateKey: stored.privateKey, sealPublicKey, sealPrivateKey, created: false };
+export function loadIdentity(path = defaultIdentityPath(), { log = () => {}, refuseNewIdentity = false } = {}) {
+  const stored = readIdentity(path);
+  if (stored === null) {
+    if (refuseNewIdentity) {
+      throw new Error(`[identity] ${path} is missing; refusing to create a new identity (--refuse-new-identity)`);
     }
-    log(`[identity] ${path} is unusable; keeping it and generating a new key`);
-  } catch (cause) {
-    const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
-    if (code !== "ENOENT") {
-      // Never overwrite a key we merely failed to read: a transient error must
-      // not become a new identity that every peer then rejects.
-      throw cause;
+
+    const identity = generateIdentity();
+    try {
+      createIdentity(identity, path);
+    } catch (cause) {
+      const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
+      if (code !== "EEXIST") throw cause;
+      // Another process won first initialization. Its fully-written file was
+      // linked into place atomically, so load that one rather than returning a
+      // private key which the next restart would no longer find.
+      return loadIdentity(path, { log, refuseNewIdentity: true });
     }
+    log(`[identity] generated ${fingerprint(identity.publicKey)}`);
+    return { ...identity, created: true };
   }
 
-  const identity = generateIdentity();
-  saveIdentity(identity, path);
-  log(`[identity] generated ${fingerprint(identity.publicKey)}`);
-  return { ...identity, created: true };
+  let sealPublicKey = stored.sealPublicKey;
+  let sealPrivateKey = stored.sealPrivateKey;
+  if (sealPublicKey === undefined && sealPrivateKey === undefined) {
+    // A valid identity created before sealing existed gains an X25519 sealing
+    // key, generated once and saved beside the signing key. This is the only
+    // migration: invalid signing material or half a sealing pair never reaches it.
+    const seal = generateSealKeyPair();
+    sealPublicKey = seal.publicKey;
+    sealPrivateKey = seal.privateKey;
+    saveIdentity({ ...stored, sealPublicKey, sealPrivateKey }, path);
+    log(`[identity] added an X25519 sealing key to ${fingerprint(stored.publicKey)}`);
+  }
+  return {
+    publicKey: stored.publicKey,
+    privateKey: stored.privateKey,
+    sealPublicKey,
+    sealPrivateKey,
+    created: false,
+  };
+}
+
+/**
+ * Write a complete temporary identity, ready for an atomic rename or link.
+ * @param {{publicKey: string, privateKey: string, sealPublicKey?: string, sealPrivateKey?: string}} identity
+ * @param {string} path
+ */
+function writeTemporaryIdentity(identity, path) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(temporary, `${JSON.stringify(identity, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+    flag: "wx",
+  });
+  chmodSync(temporary, 0o600);
+  return temporary;
+}
+
+/**
+ * Claim a missing identity path without replacing another initializer's file.
+ * A hard link publishes only a complete temporary file and fails with EEXIST if
+ * another process got there first; rename alone would be last-writer-wins.
+ *
+ * @param {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string}} identity
+ * @param {string} path
+ */
+function createIdentity(identity, path) {
+  const temporary = writeTemporaryIdentity(identity, path);
+  try {
+    linkSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 /**
@@ -182,11 +305,12 @@ export function loadIdentity(path = defaultIdentityPath(), { log = () => {} } = 
  * @param {string} [path]
  */
 export function saveIdentity(identity, path = defaultIdentityPath()) {
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = `${path}.tmp-${process.pid}`;
-  writeFileSync(temporary, `${JSON.stringify(identity, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  chmodSync(temporary, 0o600);
-  renameSync(temporary, path);
+  const temporary = writeTemporaryIdentity(identity, path);
+  try {
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
   return path;
 }
 

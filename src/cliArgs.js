@@ -36,6 +36,7 @@ export class CliError extends Error {}
 export const GLOBAL_OPTIONS = /** @type {Record<string, OptionKind>} */ ({
   state: "string",
   name: "string",
+  "refuse-new-identity": "boolean",
 });
 
 /**
@@ -364,8 +365,14 @@ export function parseArgs(argv, registry = COMMANDS) {
     const equals = token.indexOf("=");
     const key = equals === -1 ? token.slice(2) : token.slice(2, equals);
     if (!(key in GLOBAL_OPTIONS)) break; // a non-global before the command → leave it for the parse below
+    const kind = GLOBAL_OPTIONS[key];
     if (equals !== -1) {
-      leadingGlobals[key] = token.slice(equals + 1);
+      leadingGlobals[key] = kind === "boolean" ? token.slice(equals + 1) !== "false" : token.slice(equals + 1);
+      i += 1;
+    } else if (kind === "boolean") {
+      // A boolean global does not consume the command after it. Treating it like
+      // `--state` would turn `--refuse-new-identity daemon` into a bare flag parse.
+      leadingGlobals[key] = true;
       i += 1;
     } else {
       const next = argv[i + 1];
