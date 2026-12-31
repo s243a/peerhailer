@@ -36,7 +36,17 @@ import {
   sign,
   verify,
 } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 
 import { defaultStatePath } from "./state.js";
@@ -212,20 +222,88 @@ function readIdentity(path) {
 }
 
 /**
+ * Check an operator-pinned fingerprint before migration or any directory write.
+ * EXPECT_ID is a prefix so an operator can copy a shortened fingerprint, but an
+ * empty prefix is not a meaningful pin and must never become a match-everything.
+ *
+ * @param {any} stored
+ * @param {string} path
+ * @param {string | undefined} expectId
+ */
+function checkExpectedFingerprint(stored, path, expectId) {
+  if (expectId === undefined) return;
+  const actual = fingerprint(stored.publicKey);
+  if (!actual.startsWith(expectId)) {
+    throw new Error(`[identity] ${path} fingerprint ${actual} does not match expected ${expectId}; refusing to start`);
+  }
+}
+
+const MIGRATION_LOCK_RETRY_MS = 25;
+const MIGRATION_LOCK_TIMEOUT_MS = 10_000;
+
+/**
+ * Serialize legacy sealing-key migration. Unlike the directory's best-effort
+ * writer lock, identity migration never proceeds lock-less and never steals a
+ * lock: an unexplained holder fails closed instead of risking two persisted
+ * sealing keys. The caller re-reads the identity inside this critical section.
+ *
+ * @template T
+ * @param {string} path
+ * @param {() => T} migrate
+ * @returns {T}
+ */
+function withMigrationLock(path, migrate) {
+  const lockPath = `${path}.migration.lock`;
+  mkdirSync(dirname(path), { recursive: true });
+  const deadline = Date.now() + MIGRATION_LOCK_TIMEOUT_MS;
+
+  for (;;) {
+    try {
+      closeSync(openSync(lockPath, "wx", 0o600));
+      break;
+    } catch (cause) {
+      if (/** @type {NodeJS.ErrnoException} */ (cause)?.code !== "EEXIST") throw cause;
+      if (Date.now() >= deadline) {
+        throw new Error(`[identity] timed out waiting to migrate ${path}; refusing to replace it`, { cause });
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, MIGRATION_LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return migrate();
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
+}
+
+/**
  * Load this machine's identity, generating one the first time.
  *
  * Generating on first use rather than asking: a key nobody has to think about
  * is a key that exists, and a setup step people skip protects nothing. An
  * established node can opt out of that convenience with `refuseNewIdentity`.
  * Existing files are never replaced just because they are malformed or invalid.
+ * `expectId` defaults to the deployment's EXPECT_ID environment pin, so a daemon
+ * launched with that environment enforces the same pre-write check as its preflight.
  *
  * @param {string} [path]
- * @param {{log?: (message: string) => void, refuseNewIdentity?: boolean}} [options]
+ * @param {{log?: (message: string) => void, refuseNewIdentity?: boolean, expectId?: string | undefined}} [options]
  * @returns {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string, created: boolean}}
  */
-export function loadIdentity(path = defaultIdentityPath(), { log = () => {}, refuseNewIdentity = false } = {}) {
+export function loadIdentity(
+  path = defaultIdentityPath(),
+  { log = () => {}, refuseNewIdentity = false, expectId = process.env.EXPECT_ID || undefined } = {},
+) {
+  if (expectId !== undefined && (typeof expectId !== "string" || expectId.length === 0)) {
+    throw new Error("[identity] expected identity fingerprint prefix must not be empty");
+  }
+
   const stored = readIdentity(path);
   if (stored === null) {
+    if (expectId !== undefined) {
+      throw new Error(`[identity] ${path} is missing; cannot match EXPECT_ID, refusing to create a new identity`);
+    }
     if (refuseNewIdentity) {
       throw new Error(`[identity] ${path} is missing; refusing to create a new identity (--refuse-new-identity)`);
     }
@@ -239,31 +317,54 @@ export function loadIdentity(path = defaultIdentityPath(), { log = () => {}, ref
       // Another process won first initialization. Its fully-written file was
       // linked into place atomically, so load that one rather than returning a
       // private key which the next restart would no longer find.
-      return loadIdentity(path, { log, refuseNewIdentity: true });
+      return loadIdentity(path, { log, refuseNewIdentity: true, expectId });
     }
     log(`[identity] generated ${fingerprint(identity.publicKey)}`);
     return { ...identity, created: true };
   }
 
-  let sealPublicKey = stored.sealPublicKey;
-  let sealPrivateKey = stored.sealPrivateKey;
-  if (sealPublicKey === undefined && sealPrivateKey === undefined) {
-    // A valid identity created before sealing existed gains an X25519 sealing
-    // key, generated once and saved beside the signing key. This is the only
-    // migration: invalid signing material or half a sealing pair never reaches it.
-    const seal = generateSealKeyPair();
-    sealPublicKey = seal.publicKey;
-    sealPrivateKey = seal.privateKey;
-    saveIdentity({ ...stored, sealPublicKey, sealPrivateKey }, path);
-    log(`[identity] added an X25519 sealing key to ${fingerprint(stored.publicKey)}`);
+  // This check deliberately precedes legacy migration. The CLI also loads its
+  // identity before constructing or persisting directory state, so an EXPECT_ID
+  // mismatch cannot mutate either file before refusing startup.
+  checkExpectedFingerprint(stored, path, expectId);
+
+  if (stored.sealPublicKey !== undefined) {
+    return {
+      publicKey: stored.publicKey,
+      privateKey: stored.privateKey,
+      sealPublicKey: stored.sealPublicKey,
+      sealPrivateKey: stored.sealPrivateKey,
+      created: false,
+    };
   }
-  return {
-    publicKey: stored.publicKey,
-    privateKey: stored.privateKey,
-    sealPublicKey,
-    sealPrivateKey,
-    created: false,
-  };
+
+  return withMigrationLock(path, () => {
+    // Another process may have completed migration while this one waited. Its
+    // persisted pair is authoritative; never return this process's losing key.
+    const current = readIdentity(path);
+    if (current === null) {
+      throw new Error(`[identity] ${path} disappeared during migration; refusing to replace it`);
+    }
+    checkExpectedFingerprint(current, path, expectId);
+    if (current.sealPublicKey !== undefined) {
+      return {
+        publicKey: current.publicKey,
+        privateKey: current.privateKey,
+        sealPublicKey: current.sealPublicKey,
+        sealPrivateKey: current.sealPrivateKey,
+        created: false,
+      };
+    }
+
+    // A valid identity created before sealing existed gains an X25519 sealing
+    // key exactly once, saved beside unchanged signing keys. Invalid signing
+    // material or half a sealing pair never reaches this migration.
+    const seal = generateSealKeyPair();
+    const migrated = { ...current, sealPublicKey: seal.publicKey, sealPrivateKey: seal.privateKey };
+    saveIdentity(migrated, path);
+    log(`[identity] added an X25519 sealing key to ${fingerprint(current.publicKey)}`);
+    return { ...migrated, created: false };
+  });
 }
 
 /**

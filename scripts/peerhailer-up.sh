@@ -17,6 +17,7 @@
 REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 PORT=${PORT:-7645}
 EXPECT_ID=${EXPECT_ID:-}
+export EXPECT_ID
 HAIL="node $REPO/bin/hail.js"
 UI=""; [ "$1" = "ui" ] && UI="--ui"
 STRICT=""; [ -n "$EXPECT_ID" ] && STRICT="--refuse-new-identity"
@@ -34,8 +35,8 @@ i=0; while [ -z "$(ip -4 -o addr show tailscale0 2>/dev/null)" ] && [ "$i" -lt 3
 echo "[up] tailscale: $(tailscale ip -4 2>/dev/null || echo DOWN)"
 
 # 2. Identity check: did the last save keep the key peers pin? EXPECT_ID makes
-#    this strict: a missing file, a load failure, or a different fingerprint stops
-#    the script before it can start the wrong node.
+#    this strict and is checked inside the CLI before identity migration or
+#    directory persistence. It is exported, so daemon startup enforces it again.
 if ! ID=$($HAIL status $STRICT); then
   echo "[up] ERROR: identity could not be loaded; daemon not started" >&2
   exit 1
