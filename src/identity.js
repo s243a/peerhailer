@@ -148,12 +148,15 @@ export function generateIdentity() {
  * Exactly one SPKI public-key PEM block, with no private key, second key, or
  * other trailing material. Node's createPublicKey deliberately accepts all of
  * those and takes the first usable key, so parsing alone is not a representation
- * boundary. Formatting remains liberal: LF/CRLF, alternate base64 line wrapping,
- * and surrounding whitespace are valid and their original text is retained for
+ * boundary. The decoded payload is also checked below against the parsed key's
+ * canonical SPKI DER, so extra bytes cannot hide inside an otherwise single block.
+ * Formatting remains liberal: LF/CRLF, alternate base64 line wrapping, and
+ * surrounding whitespace are valid and their original text is retained for
  * fingerprint compatibility.
  */
 const SINGLE_PUBLIC_KEY_PEM =
-  /^\s*-----BEGIN PUBLIC KEY-----[ \t]*\r?\n[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----[ \t]*\s*$/;
+  /^\s*-----BEGIN PUBLIC KEY-----[ \t]*\r?\n([A-Za-z0-9+/= \t\r\n]+)-----END PUBLIC KEY-----[ \t]*\s*$/;
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /**
  * Check that a persisted pair has the expected algorithm and that the private key
@@ -169,8 +172,19 @@ function validateKeyPair(publicPem, privatePem, algorithm, label) {
   if (typeof publicPem !== "string" || typeof privatePem !== "string") {
     throw new Error(`${label} public and private keys must be strings`);
   }
-  if (!SINGLE_PUBLIC_KEY_PEM.test(publicPem)) {
+  const pem = SINGLE_PUBLIC_KEY_PEM.exec(publicPem);
+  if (!pem) {
     throw new Error(`${label} public key must contain exactly one PEM public-key block and no additional material`);
+  }
+  const base64 = (pem[1] ?? "").replace(/[ \t\r\n]/g, "");
+  if (base64.length === 0 || !STRICT_BASE64.test(base64)) {
+    throw new Error(`${label} public key PEM payload is not strict canonical base64`);
+  }
+  const decoded = Buffer.from(base64, "base64");
+  // The round-trip also rejects non-zero unused bits in the final base64
+  // character, which Buffer's deliberately lenient decoder would otherwise hide.
+  if (decoded.toString("base64") !== base64) {
+    throw new Error(`${label} public key PEM payload is not strict canonical base64`);
   }
 
   let publicKey;
@@ -186,6 +200,9 @@ function validateKeyPair(publicPem, privatePem, algorithm, label) {
   }
 
   const published = publicKey.export({ type: "spki", format: "der" });
+  if (!decoded.equals(published)) {
+    throw new Error(`${label} public key PEM payload must equal its canonical SPKI DER bytes`);
+  }
   const derived = createPublicKey(privateKey).export({ type: "spki", format: "der" });
   if (!published.equals(derived)) throw new Error(`${label} public and private keys do not match`);
 }

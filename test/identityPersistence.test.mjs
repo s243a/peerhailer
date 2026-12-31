@@ -100,7 +100,13 @@ test("malformed, structurally invalid, and wrong-algorithm files are preserved",
   }
 });
 
-test("public fields reject private or additional PEM material before id output or directory persistence", async (t) => {
+function appendDecodedPublicBytes(pem) {
+  const der = Buffer.from(pem.replace(/-----[A-Z ]+-----|\s/g, ""), "base64");
+  const payload = Buffer.concat([der, Buffer.from([0xde, 0xad, 0xbe, 0xef])]).toString("base64");
+  return `-----BEGIN PUBLIC KEY-----\n${payload}\n-----END PUBLIC KEY-----\n`;
+}
+
+test("public fields enforce one canonical SPKI payload before id output or directory persistence", async (t) => {
   const valid = generateIdentity();
   const cases = [
     ["private-only signing public key", { publicKey: valid.privateKey }],
@@ -111,6 +117,12 @@ test("public fields reject private or additional PEM material before id output o
       { sealPublicKey: `${valid.sealPublicKey}\n${valid.sealPrivateKey}` },
     ],
     ["two signing public-key blocks", { publicKey: `${valid.publicKey}\n${valid.publicKey}` }],
+    ["Ed25519 public PEM with extra decoded bytes", { publicKey: appendDecodedPublicBytes(valid.publicKey) }],
+    ["X25519 public PEM with extra decoded bytes", { sealPublicKey: appendDecodedPublicBytes(valid.sealPublicKey) }],
+    [
+      "signing public PEM with invalid base64 padding",
+      { publicKey: valid.publicKey.replace(/=+\n-----END PUBLIC KEY-----/, "===\n-----END PUBLIC KEY-----") },
+    ],
   ];
 
   for (const [name, replacement] of cases) {
@@ -123,7 +135,7 @@ test("public fields reject private or additional PEM material before id output o
 
       const result = await command(process.execPath, [CLI, "--state", statePath, "id"]);
       assert.notEqual(result.code, 0, result.out);
-      assert.match(result.stderr, /exactly one PEM public-key block/);
+      assert.match(result.stderr, /exactly one PEM public-key block|strict canonical base64|canonical SPKI DER/);
       assert.equal(result.stdout, "", "hail id emits no key from an invalid representation");
       assert.equal(existsSync(statePath), false, "startup refuses before directory persistence");
       assert.equal(readFileSync(identityPath, "utf8"), original, "the invalid identity bytes remain unchanged");
