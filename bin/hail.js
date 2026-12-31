@@ -84,9 +84,15 @@ try {
 const [command, ...rest] = positional;
 const statePath = typeof flags.state === "string" ? flags.state : defaultStatePath();
 const stored = loadState(statePath, { log: (m) => process.stderr.write(`${m}\n`) });
-const identity = loadIdentity(defaultIdentityPath(statePath), {
-  log: (m) => process.stderr.write(`${m}\n`),
-});
+let identity;
+try {
+  identity = loadIdentity(defaultIdentityPath(statePath), {
+    log: (m) => process.stderr.write(`${m}\n`),
+    refuseNewIdentity: flags["refuse-new-identity"] === true,
+  });
+} catch (cause) {
+  fail(cause instanceof Error ? cause.message : String(cause));
+}
 
 const directory = createDirectory({
   ...stored,
@@ -2042,6 +2048,7 @@ switch (command) {
         "    ... --debug [minutes]      open a diagnostics window that closes itself",
         "",
         "  --state <path>               use a different directory file",
+        "  --refuse-new-identity        fail if the identity file is missing (for established nodes)",
       ].join("\n"),
     );
 }
