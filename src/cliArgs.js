@@ -147,10 +147,7 @@ export const COMMANDS = {
       // --reports-port is optional: bare means the child announces its own port; given a value that
       // value is the command line (the flag can precede the line and swallow it). label/agent/role/
       // tunnel/supervisor-tunnel are offer metadata the composer advertises via /offers.
-      add: {
-        positionals: ["name", "...command"],
-        options: { "reports-port": "optional", label: "string", agent: "string", role: "string", tunnel: "string", "supervisor-tunnel": "string" },
-      },
+      add: { positionals: ["name", "...command"], options: { "reports-port": "optional", label: "string", agent: "string", role: "string", tunnel: "string", "supervisor-tunnel": "string" } },
       remove: { positionals: ["name"], options: {} },
     },
   },
@@ -176,13 +173,21 @@ export const COMMANDS = {
   name: { positionals: ["newname"], options: {} },
   // Print this machine's public key (`hail id > sol.pub`). No args.
   id: { positionals: [], options: {} },
+  // Offline backup/recovery primitives. No passphrase option exists by design:
+  // secrets arrive only on stdin. The handler runs before normal state loading.
+  identity: {
+    actions: {
+      backup: { positionals: ["output"], options: {} },
+      verify: { positionals: ["archive"], options: {} },
+    },
+  },
   // Drop a peer/candidate from the directory.
   forget: { positionals: ["name"], options: {} },
   // Directory summaries; neither reads a flag or positional.
   status: { positionals: [], options: {} },
   peers: { positionals: [], options: {} },
   // Client side: drive a shell on another peer. The action is the THIRD positional
-  // (open|send|poll|close|exec), so this is a flat command like `files`, not a grouped one; the
+  // (open|send|poll|close|exec) as a flat command like `files`, not a grouped one; the
   // handler checks per-action arity. A send/exec payload carrying its own `--flags` goes after `--`
   // (as with `commands`/`shells`); `--raw` is the one real option.
   shell: { positionals: ["peer", "name", "action", "...args"], options: { raw: "boolean" } },
