@@ -208,6 +208,51 @@ function validateKeyPair(publicPem, privatePem, algorithm, label) {
 }
 
 /**
+ * Validate the key material shared by the daemon loader and offline backups.
+ * Legacy loading may permit two absent sealing fields; backup and recovery never
+ * may, because they must neither migrate nor silently drop half of the identity.
+ *
+ * @param {any} stored
+ * @param {boolean} requireSealing
+ */
+function validateIdentityFields(stored, requireSealing) {
+  validateKeyPair(stored.publicKey, stored.privateKey, "ed25519", "identity");
+  const hasSealPublic = stored.sealPublicKey !== undefined;
+  const hasSealPrivate = stored.sealPrivateKey !== undefined;
+  if (hasSealPublic !== hasSealPrivate) {
+    throw new Error("sealing public and private keys must either both be present or both be absent (legacy)");
+  }
+  if (requireSealing && !hasSealPublic) {
+    throw new Error("a complete identity requires both Ed25519 and X25519 key pairs");
+  }
+  if (hasSealPublic) {
+    validateKeyPair(stored.sealPublicKey, stored.sealPrivateKey, "x25519", "sealing");
+  }
+}
+
+/**
+ * Validate and return exactly the four fields carried by a version-1 backup.
+ * The original public PEM strings are returned verbatim, including line endings
+ * and wrapping, so their existing fingerprints remain unchanged.
+ *
+ * @param {unknown} stored
+ * @returns {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string}}
+ */
+export function validateCompleteIdentity(stored) {
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+    throw new Error("identity is not an identity object");
+  }
+  const value = /** @type {any} */ (stored);
+  validateIdentityFields(value, true);
+  return {
+    publicKey: value.publicKey,
+    privateKey: value.privateKey,
+    sealPublicKey: value.sealPublicKey,
+    sealPrivateKey: value.sealPrivateKey,
+  };
+}
+
+/**
  * Read and validate an existing identity. Null means only ENOENT; every other
  * outcome is either a sound identity (possibly a legacy one) or a loud error.
  *
@@ -236,20 +281,33 @@ function readIdentity(path) {
   }
 
   try {
-    validateKeyPair(stored.publicKey, stored.privateKey, "ed25519", "identity");
-    const hasSealPublic = stored.sealPublicKey !== undefined;
-    const hasSealPrivate = stored.sealPrivateKey !== undefined;
-    if (hasSealPublic !== hasSealPrivate) {
-      throw new Error("sealing public and private keys must either both be present or both be absent (legacy)");
-    }
-    if (hasSealPublic) {
-      validateKeyPair(stored.sealPublicKey, stored.sealPrivateKey, "x25519", "sealing");
-    }
+    validateIdentityFields(stored, false);
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause);
     throw new Error(`[identity] ${path}: ${detail}; refusing to replace it`, { cause });
   }
   return stored;
+}
+
+/**
+ * Read an existing complete identity without initialization, migration, an
+ * EXPECT_ID check, or any write. This is the offline backup/recovery boundary:
+ * missing and legacy files are errors here rather than loadIdentity triggers.
+ *
+ * @param {string} [path]
+ * @returns {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string}}
+ */
+export function readCompleteIdentity(path = defaultIdentityPath()) {
+  const stored = readIdentity(path);
+  if (stored === null) {
+    throw new Error(`[identity] ${path} is missing; refusing to use it offline`);
+  }
+  try {
+    return validateCompleteIdentity(stored);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`[identity] ${path}: ${detail}; refusing to use it offline`, { cause });
+  }
 }
 
 /**
