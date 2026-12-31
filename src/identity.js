@@ -145,6 +145,17 @@ export function generateIdentity() {
 }
 
 /**
+ * Exactly one SPKI public-key PEM block, with no private key, second key, or
+ * other trailing material. Node's createPublicKey deliberately accepts all of
+ * those and takes the first usable key, so parsing alone is not a representation
+ * boundary. Formatting remains liberal: LF/CRLF, alternate base64 line wrapping,
+ * and surrounding whitespace are valid and their original text is retained for
+ * fingerprint compatibility.
+ */
+const SINGLE_PUBLIC_KEY_PEM =
+  /^\s*-----BEGIN PUBLIC KEY-----[ \t]*\r?\n[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----[ \t]*\s*$/;
+
+/**
  * Check that a persisted pair has the expected algorithm and that the private key
  * actually derives the public key beside it. Parsing alone is not enough: a valid
  * but mismatched pair would make the node publish one identity and sign as another.
@@ -157,6 +168,9 @@ export function generateIdentity() {
 function validateKeyPair(publicPem, privatePem, algorithm, label) {
   if (typeof publicPem !== "string" || typeof privatePem !== "string") {
     throw new Error(`${label} public and private keys must be strings`);
+  }
+  if (!SINGLE_PUBLIC_KEY_PEM.test(publicPem)) {
+    throw new Error(`${label} public key must contain exactly one PEM public-key block and no additional material`);
   }
 
   let publicKey;

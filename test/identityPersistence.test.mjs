@@ -37,9 +37,11 @@ function scratch(t, prefix = "peerhailer-id-persistence-") {
 async function command(file, args, options = {}) {
   try {
     const { stdout, stderr } = await run(file, args, options);
-    return { code: 0, out: stdout + stderr };
+    return { code: 0, out: stdout + stderr, stdout, stderr };
   } catch (error) {
-    return { code: error.code ?? 1, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
+    const stdout = error.stdout ?? "";
+    const stderr = error.stderr ?? "";
+    return { code: error.code ?? 1, out: `${stdout}${stderr}`, stdout, stderr };
   }
 }
 
@@ -96,6 +98,71 @@ test("malformed, structurally invalid, and wrong-algorithm files are preserved",
     assert.throws(() => loadIdentity(path), /refusing to replace it/, name);
     assert.equal(readFileSync(path, "utf8"), original, `${name}: the invalid file was not overwritten`);
   }
+});
+
+test("public fields reject private or additional PEM material before id output or directory persistence", async (t) => {
+  const valid = generateIdentity();
+  const cases = [
+    ["private-only signing public key", { publicKey: valid.privateKey }],
+    ["private-only sealing public key", { sealPublicKey: valid.sealPrivateKey }],
+    ["signing public key with appended private material", { publicKey: `${valid.publicKey}\n${valid.privateKey}` }],
+    [
+      "sealing public key with appended private material",
+      { sealPublicKey: `${valid.sealPublicKey}\n${valid.sealPrivateKey}` },
+    ],
+    ["two signing public-key blocks", { publicKey: `${valid.publicKey}\n${valid.publicKey}` }],
+  ];
+
+  for (const [name, replacement] of cases) {
+    await t.test(name, async (t) => {
+      const dir = scratch(t);
+      const statePath = join(dir, "directory.json");
+      const identityPath = join(dir, "identity.json");
+      const original = `${JSON.stringify({ ...valid, ...replacement }, null, 2)}\n`;
+      writeFileSync(identityPath, original);
+
+      const result = await command(process.execPath, [CLI, "--state", statePath, "id"]);
+      assert.notEqual(result.code, 0, result.out);
+      assert.match(result.stderr, /exactly one PEM public-key block/);
+      assert.equal(result.stdout, "", "hail id emits no key from an invalid representation");
+      assert.equal(existsSync(statePath), false, "startup refuses before directory persistence");
+      assert.equal(readFileSync(identityPath, "utf8"), original, "the invalid identity bytes remain unchanged");
+    });
+  }
+});
+
+function rewrapPublicPem(pem, width, newline) {
+  const lines = pem.trim().split(/\r?\n/);
+  const body = lines.slice(1, -1).join("");
+  return `\n${lines[0]}${newline}${(body.match(new RegExp(`.{1,${width}}`, "g")) ?? []).join(newline)}${newline}${lines.at(-1)}${newline}`;
+}
+
+test("legitimate public PEM formatting and its fingerprints survive loading and legacy migration", (t) => {
+  const dir = scratch(t);
+  const generated = generateIdentity();
+  const publicKey = rewrapPublicPem(generated.publicKey, 16, "\r\n");
+  const sealPublicKey = rewrapPublicPem(generated.sealPublicKey, 24, "\r\n");
+  const current = { ...generated, publicKey, sealPublicKey };
+  const currentPath = join(dir, "current.json");
+  const currentBytes = `${JSON.stringify(current, null, 2)}\n`;
+  writeFileSync(currentPath, currentBytes);
+  const identityFingerprint = fingerprint(publicKey);
+  const sealingFingerprint = fingerprint(sealPublicKey);
+
+  const loaded = loadIdentity(currentPath);
+  assert.equal(loaded.publicKey, publicKey, "loading does not canonicalize the stored signing PEM");
+  assert.equal(loaded.sealPublicKey, sealPublicKey, "loading does not canonicalize the stored sealing PEM");
+  assert.equal(fingerprint(loaded.publicKey), identityFingerprint);
+  assert.equal(fingerprint(loaded.sealPublicKey), sealingFingerprint);
+  assert.equal(readFileSync(currentPath, "utf8"), currentBytes, "a valid current identity is not rewritten");
+
+  const legacyPath = join(dir, "legacy.json");
+  writeFileSync(legacyPath, JSON.stringify({ publicKey, privateKey: generated.privateKey }));
+  const migrated = loadIdentity(legacyPath);
+  const persisted = JSON.parse(readFileSync(legacyPath, "utf8"));
+  assert.equal(migrated.publicKey, publicKey);
+  assert.equal(persisted.publicKey, publicKey, "migration preserves the existing public representation byte-for-byte");
+  assert.equal(fingerprint(migrated.publicKey), identityFingerprint, "migration preserves the existing fingerprint");
 });
 
 test("an unreadable identity path fails closed without replacement", (t) => {
