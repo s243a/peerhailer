@@ -1605,7 +1605,7 @@ switch (command) {
       log(`service ${name} removed`);
       break;
     }
-    const names = Object.keys(services);
+    const names = Object.keys(declared);
     if (names.length === 0) {
       log('no services declared. hail services add <name> "<command line with {port}>"');
       break;
@@ -1648,7 +1648,7 @@ switch (command) {
       break;
     }
 
-    const names = Object.keys(commands);
+    const names = Object.keys(declared);
     if (names.length === 0) {
       log('no commands declared. hail commands add <name> "<command line>"');
       break;
