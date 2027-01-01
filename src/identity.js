@@ -39,10 +39,13 @@ import {
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   linkSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -55,6 +58,50 @@ import { generateSealKeyPair } from "./sealing.js";
 /** @param {string} [statePath] */
 export function defaultIdentityPath(statePath = defaultStatePath()) {
   return join(dirname(statePath), "identity.json");
+}
+
+const OFFLINE_IDENTITY_MAX_BYTES = 64 * 1024;
+
+/**
+ * Read a bounded regular file without first blocking on a FIFO or other special
+ * file. O_NONBLOCK is harmless for regular files and is used where Node exposes it;
+ * the descriptor is checked before any read. The size is checked again through the
+ * read bound so growth after fstat cannot produce an unbounded allocation or read.
+ *
+ * This is an internal shared boundary for offline backup files, not a replacement
+ * for the normal initializing/migrating identity loader.
+ *
+ * @param {string} path
+ * @param {number} maxBytes
+ * @param {string} label
+ * @returns {string}
+ */
+export function readBoundedRegularFile(path, maxBytes, label) {
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (cause) {
+    const error = new Error(`could not read ${label} ${path}`, { cause });
+    const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
+    if (code !== undefined) Object.assign(error, { code });
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`${label} must be a regular file`);
+    if (stat.size > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (count === 0) break;
+      offset += count;
+    }
+    if (offset > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -257,34 +304,44 @@ export function validateCompleteIdentity(stored) {
  * outcome is either a sound identity (possibly a legacy one) or a loud error.
  *
  * @param {string} path
+ * @param {{offline?: boolean}} [options]
  */
-function readIdentity(path) {
+function readIdentity(path, { offline = false } = {}) {
+  const refusal = offline ? "refusing to use it offline" : "refusing to replace it";
   let text;
   try {
-    text = readFileSync(path, "utf8");
+    text = offline
+      ? readBoundedRegularFile(path, OFFLINE_IDENTITY_MAX_BYTES, "offline identity")
+      : readFileSync(path, "utf8");
   } catch (cause) {
     const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
     if (code === "ENOENT") return null;
     // Never overwrite a key we merely failed to read: a transient error must
-    // not become a new identity that every peer then rejects.
-    throw new Error(`[identity] could not read ${path}; refusing to replace it`, { cause });
+    // not become a new identity that every peer then rejects. Offline callers
+    // also need the bounded-reader cause to distinguish special files and size
+    // failures from an ordinary open error.
+    if (offline) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(`[identity] ${path}: ${detail}; ${refusal}`, { cause });
+    }
+    throw new Error(`[identity] could not read ${path}; ${refusal}`, { cause });
   }
 
   let stored;
   try {
     stored = JSON.parse(text);
   } catch (cause) {
-    throw new Error(`[identity] ${path} is malformed; refusing to replace it`, { cause });
+    throw new Error(`[identity] ${path} is malformed; ${refusal}`, { cause });
   }
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
-    throw new Error(`[identity] ${path} is not an identity object; refusing to replace it`);
+    throw new Error(`[identity] ${path} is not an identity object; ${refusal}`);
   }
 
   try {
     validateIdentityFields(stored, false);
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause);
-    throw new Error(`[identity] ${path}: ${detail}; refusing to replace it`, { cause });
+    throw new Error(`[identity] ${path}: ${detail}; ${refusal}`, { cause });
   }
   return stored;
 }
@@ -298,7 +355,7 @@ function readIdentity(path) {
  * @returns {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey: string}}
  */
 export function readCompleteIdentity(path = defaultIdentityPath()) {
-  const stored = readIdentity(path);
+  const stored = readIdentity(path, { offline: true });
   if (stored === null) {
     throw new Error(`[identity] ${path} is missing; refusing to use it offline`);
   }
@@ -458,7 +515,7 @@ export function loadIdentity(
 
 /**
  * Write a complete temporary identity, ready for an atomic rename or link.
- * @param {{publicKey: string, privateKey: string, sealPublicKey?: string, sealPrivateKey?: string}} identity
+ * @param {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey?: string}} identity
  * @param {string} path
  */
 function writeTemporaryIdentity(identity, path) {
@@ -491,7 +548,7 @@ function createIdentity(identity, path) {
 }
 
 /**
- * @param {{publicKey: string, privateKey: string, sealPublicKey?: string, sealPrivateKey?: string}} identity
+ * @param {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey?: string}} identity
  * @param {string} [path]
  */
 export function saveIdentity(identity, path = defaultIdentityPath()) {
