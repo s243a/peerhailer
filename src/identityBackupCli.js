@@ -5,6 +5,8 @@
  *
  * @module identityBackupCli
  */
+import { StringDecoder } from "node:string_decoder";
+
 import { defaultIdentityPath, fingerprint } from "./identity.js";
 import {
   BACKUP_FORMAT,
@@ -48,23 +50,67 @@ async function readPipedPassphrase(confirm) {
 }
 
 /**
- * Read one terminal line without echoing it. Raw mode is always restored, including
- * cancellation and over-limit errors. Prompts and newlines go to stderr, not stdout.
+ * Keep one async iterator and one raw-mode scope for the whole terminal exchange.
+ * Returning from a `for await` loop would call the iterator's return method and
+ * destroy stdin; the confirmation would then read an aborted stream. Shared pending
+ * text also preserves a confirmation already buffered behind the first Enter.
  *
- * @param {string} prompt
+ * StringDecoder retains a UTF-8 code point split between chunks. CRLF is consumed as
+ * one terminator even when its LF arrives in a later prompt's first pending chunk.
+ * Raw mode is restored and stdin paused on success, mismatch, cancellation, EOF, and
+ * over-limit errors. Prompts and newlines go to stderr, never stdout.
+ *
+ * @param {boolean} confirm
  */
-async function readHiddenPassphrase(prompt) {
-  process.stderr.write(prompt);
-  process.stdin.setRawMode(true);
-  process.stdin.resume();
-  let passphrase = "";
-  try {
-    for await (const chunk of process.stdin) {
-      for (const character of chunk.toString()) {
-        const code = character.charCodeAt(0);
-        if (code === 10 || code === 13 || code === 4) return passphrase;
-        if (code === 3) throw new Error("passphrase input cancelled");
-        if (code === 127 || code === 8) {
+async function readTerminalPassphrase(confirm) {
+  const input = process.stdin;
+  const iterator = input[Symbol.asyncIterator]();
+  const decoder = new StringDecoder("utf8");
+  const initiallyRaw = input.isRaw === true;
+  let pending = "";
+  let ended = false;
+  let swallowLf = false;
+
+  /** @returns {Promise<string | null>} */
+  async function nextCharacter() {
+    for (;;) {
+      if (pending.length > 0) {
+        const codePoint = pending.codePointAt(0);
+        if (codePoint === undefined) return null;
+        const character = String.fromCodePoint(codePoint);
+        pending = pending.slice(character.length);
+        if (swallowLf) {
+          swallowLf = false;
+          if (character === "\n") continue;
+        }
+        return character;
+      }
+      if (ended) return null;
+      const { value, done } = await iterator.next();
+      if (done) {
+        ended = true;
+        pending = decoder.end();
+      } else {
+        pending = decoder.write(Buffer.isBuffer(value) ? value : Buffer.from(value));
+      }
+    }
+  }
+
+  /** @param {string} prompt */
+  async function readHiddenPassphrase(prompt) {
+    process.stderr.write(prompt);
+    let passphrase = "";
+    try {
+      for (;;) {
+        const character = await nextCharacter();
+        if (character === null) throw new Error("passphrase input ended before Enter");
+        if (character === "\r") {
+          swallowLf = true;
+          return passphrase;
+        }
+        if (character === "\n" || character === "\x04") return passphrase;
+        if (character === "\x03") throw new Error("passphrase input cancelled");
+        if (character === "\x7f" || character === "\b") {
           passphrase = Array.from(passphrase).slice(0, -1).join("");
           continue;
         }
@@ -73,24 +119,34 @@ async function readHiddenPassphrase(prompt) {
           throw new Error(`backup passphrase exceeds ${BACKUP_LIMITS.passphraseBytes} UTF-8 bytes`);
         }
       }
+    } finally {
+      process.stderr.write("\n");
     }
-    throw new Error("passphrase input ended before Enter");
+  }
+
+  try {
+    // Enable raw mode before the first prompt so a fast PTY client cannot race
+    // the prompt and have its first entry echoed by the terminal driver.
+    input.setRawMode(true);
+    input.resume();
+    const passphrase = await readHiddenPassphrase(confirm ? "New backup passphrase: " : "Backup passphrase: ");
+    if (!confirm) return passphrase;
+    const repeated = await readHiddenPassphrase("Repeat backup passphrase: ");
+    if (passphrase !== repeated) throw new Error("backup passphrases do not match");
+    return passphrase;
   } finally {
-    process.stdin.setRawMode(false);
-    process.stdin.pause();
-    process.stderr.write("\n");
+    try {
+      input.setRawMode(initiallyRaw);
+    } finally {
+      input.pause();
+    }
   }
 }
 
 /** @param {boolean} confirm */
 async function readPassphrase(confirm) {
   if (!process.stdin.isTTY) return readPipedPassphrase(confirm);
-  const passphrase = await readHiddenPassphrase(confirm ? "New backup passphrase: " : "Backup passphrase: ");
-  if (confirm) {
-    const repeated = await readHiddenPassphrase("Repeat backup passphrase: ");
-    if (passphrase !== repeated) throw new Error("backup passphrases do not match");
-  }
-  return passphrase;
+  return readTerminalPassphrase(confirm);
 }
 
 /**

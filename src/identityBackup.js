@@ -21,13 +21,11 @@ import {
   scryptSync,
 } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
+  fchmodSync,
   fsyncSync,
-  fstatSync,
   linkSync,
   openSync,
-  readSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -35,6 +33,7 @@ import { dirname } from "node:path";
 
 import {
   fingerprint,
+  readBoundedRegularFile,
   readCompleteIdentity,
   validateCompleteIdentity,
 } from "./identity.js";
@@ -218,36 +217,12 @@ function encryptIdentity(identity, passphrase) {
 }
 
 /**
- * Read no more than the archive bound, even if the file grows after fstat.
+ * Read no more than the archive bound, even if the file grows after fstat. The
+ * shared reader opens nonblocking where supported and rejects special files first.
  * @param {string} path
  */
 function readArchive(path) {
-  let fd;
-  try {
-    fd = openSync(path, "r");
-  } catch (cause) {
-    throw new Error(`could not read identity backup ${path}`, { cause });
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error("identity backup must be a regular file");
-    if (stat.size > BACKUP_LIMITS.archiveBytes) {
-      throw new Error(`identity backup exceeds ${BACKUP_LIMITS.archiveBytes} bytes`);
-    }
-    const buffer = Buffer.alloc(BACKUP_LIMITS.archiveBytes + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = readSync(fd, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    if (offset > BACKUP_LIMITS.archiveBytes) {
-      throw new Error(`identity backup exceeds ${BACKUP_LIMITS.archiveBytes} bytes`);
-    }
-    return buffer.subarray(0, offset).toString("utf8");
-  } finally {
-    closeSync(fd);
-  }
+  return readBoundedRegularFile(path, BACKUP_LIMITS.archiveBytes, "identity backup");
 }
 
 /**
@@ -260,15 +235,20 @@ function readArchive(path) {
  */
 function publishNewBackup(outputPath, body) {
   const temporary = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
+  let created = false;
   try {
     const fd = openSync(temporary, "wx", 0o600);
+    created = true;
     try {
+      // Use the descriptor, not a pathname that an untrusted directory could
+      // replace between open and chmod. The output directory must be trusted;
+      // link and cleanup still necessarily name entries within it.
+      fchmodSync(fd, 0o600);
       writeFileSync(fd, body, "utf8");
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    chmodSync(temporary, 0o600);
     try {
       linkSync(temporary, outputPath);
     } catch (cause) {
@@ -291,7 +271,9 @@ function publishNewBackup(outputPath, body) {
       /* unsupported directory fsync does not undo the safely published backup */
     }
   } finally {
-    rmSync(temporary, { force: true });
+    // An open failure (including an unlikely temporary-name collision) must not
+    // remove a file that this invocation never created.
+    if (created) rmSync(temporary, { force: true });
   }
 }
 

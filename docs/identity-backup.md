@@ -96,6 +96,7 @@ an identity payload:
 | Resource | Version-1 boundary |
 | --- | --- |
 | Archive file | At most 65,536 bytes. |
+| Offline source identity | At most 65,536 bytes before JSON parsing. |
 | Decrypted identity / ciphertext | At most 16,384 bytes, and ciphertext is nonempty. |
 | Passphrase | Nonempty; at most 1,024 UTF-8 bytes. |
 | Salt / IV / authentication tag | Exactly 16 / 12 / 16 decoded bytes. |
@@ -108,12 +109,20 @@ Creation uses `N = 32768`, `r = 8`, `p = 1`. These are format bounds, not operat
 settings in this slice; keeping creation on one parameter set keeps the CLI small.
 They are not a claim that one parameter set fits every machine forever.
 
+Archives and offline source identities are opened with `O_NONBLOCK` where Node
+supports it, then checked through the opened descriptor to be regular files before
+any read. A writerless FIFO therefore fails instead of blocking the command. The
+read itself remains capped one byte beyond the applicable bound so file growth after
+`fstat` cannot bypass it. Normal daemon identity loading is unchanged by this
+offline-only boundary.
+
 ## Output safety and platform limits
 
-Creation writes a mode-`0600` temporary file in the output directory, flushes its
-contents with `fsync`, and publishes it with a hard link. Link creation is atomic
-and fails if the output already exists, including when two creators race. There is
-no overwrite mode. Temporary files are removed on success or failure, and a
+Creation opens a mode-`0600` temporary file in the output directory, enforces that
+mode with `fchmod` on the opened descriptor, flushes its contents with `fsync`, and
+publishes it with a hard link. Link creation is atomic and fails if the output
+already exists, including when two creators race. There is no overwrite mode. A
+temporary path is cleaned up only if this invocation successfully created it, and a
 best-effort parent-directory `fsync` follows publication where supported.
 
 The important platform qualifications are:
@@ -128,6 +137,11 @@ The important platform qualifications are:
   overwrite-prone rename. Directory `fsync` is not available on every platform;
   atomic no-overwrite publication is not a promise of power-loss durability on
   every filesystem.
+- **The output directory must be trusted.** Descriptor-based `fchmod` avoids a
+  chmod-path race, and cleanup is conditional on this invocation creating the
+  temporary file. However, hard-link publication and cleanup still use pathnames.
+  An attacker able to replace entries in the output directory could race those
+  operations. Use a directory writable only by the intended account.
 - **Secrets exist in process memory while working.** Derived-key and plaintext
   buffers are cleared best-effort, but JavaScript strings and runtime copies cannot
   be guaranteed completely erased. A same-uid/live-process compromise remains
