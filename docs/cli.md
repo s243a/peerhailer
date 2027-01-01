@@ -70,10 +70,23 @@ node bin/hail.js identity verify ./node.backup.json
 ```
 
 Passphrases are read only from stdin, never from command-line options. The output
-is a new no-overwrite file; verification reports only the public fingerprint. The
-format, resource bounds, platform limitations, and the unrecoverable consequence
-of losing the passphrase are in [docs/identity-backup.md](identity-backup.md).
-There is deliberately no restore command in this slice.
+is a new no-overwrite file; verification reports only the public fingerprint.
+
+An archive can be restored only to a new, explicitly named offline file. This
+operation writes **plaintext private keys** and still does not install or replace
+any node's identity or alter directory/trust state:
+
+```sh
+node bin/hail.js identity restore ./node.backup.json ./recovered-identity.json
+```
+
+Restore takes one passphrase line from piped stdin or hidden interactive input.
+It requires an existing trusted parent directory, refuses every existing output
+entry (including symlinks and special files), and refuses the default live
+identity path. On Windows, restrict the parent directory's ACL; Unix `0600` is
+not equivalent to a private ACL. The format, resource bounds, platform
+limitations, and the unrecoverable consequence of losing the passphrase are in
+[docs/identity-backup.md](identity-backup.md).
 
 ## Admitting a peer
 

@@ -182,6 +182,7 @@ export const COMMANDS = {
     actions: {
       backup: { positionals: ["output"], options: {} },
       verify: { positionals: ["archive"], options: {} },
+      restore: { positionals: ["archive", "output"], options: {} },
     },
   },
   // Drop a peer/candidate from the directory.

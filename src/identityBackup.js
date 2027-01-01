@@ -7,8 +7,9 @@
  * the ciphertext as additional authenticated data, and every untrusted size and
  * work parameter is bounded before scrypt or JSON payload processing.
  *
- * There is no restore operation here. Creation reads a complete identity without
- * loadIdentity's initialization or migration paths, and verification only reads.
+ * Creation reads a complete identity without loadIdentity's initialization or
+ * migration paths. Verification only reads. Restoration is a separate, explicit
+ * new-path operation that writes plaintext keys and never selects a live identity.
  * Node's standard library is the entire implementation dependency.
  *
  * @module identityBackup
@@ -227,13 +228,16 @@ function readArchive(path) {
 
 /**
  * Publish a complete temporary file without replacing an existing directory entry.
- * A hard link is atomic and fails with EEXIST; rename alone would be last-writer-wins.
- * The temporary file is in the output directory, so no cross-filesystem move is needed.
+ * A hard link is atomic and fails with EEXIST for regular files, symlinks, and special
+ * entries alike; rename alone would be last-writer-wins. The temporary file is in the
+ * output directory, so no cross-filesystem move is needed. Callers must have validated
+ * all identity material before reaching this function.
  *
  * @param {string} outputPath
  * @param {string} body
+ * @param {string} label
  */
-function publishNewBackup(outputPath, body) {
+function publishNewFile(outputPath, body, label) {
   const temporary = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
   let created = false;
   try {
@@ -253,7 +257,7 @@ function publishNewBackup(outputPath, body) {
       linkSync(temporary, outputPath);
     } catch (cause) {
       if (/** @type {NodeJS.ErrnoException} */ (cause)?.code === "EEXIST") {
-        throw new Error(`backup output ${outputPath} already exists; refusing to overwrite`, { cause });
+        throw new Error(`${label} ${outputPath} already exists; refusing to overwrite`, { cause });
       }
       throw cause;
     }
@@ -288,7 +292,7 @@ export function createIdentityBackup({ identityPath, outputPath, passphrase }) {
   validatePassphrase(passphrase);
   const identity = readCompleteIdentity(identityPath);
   const archive = encryptIdentity(identity, passphrase);
-  publishNewBackup(outputPath, `${JSON.stringify(archive, null, 2)}\n`);
+  publishNewFile(outputPath, `${JSON.stringify(archive, null, 2)}\n`, "backup output");
   return { outputPath, fingerprint: fingerprint(identity.publicKey) };
 }
 
@@ -356,4 +360,19 @@ export function verifyIdentityBackup({ archivePath, passphrase }) {
     key.fill(0);
     plaintext?.fill(0);
   }
+}
+
+/**
+ * Restore an authenticated, strictly validated identity to a new plaintext file.
+ * Verification completes before any temporary output is opened. JSON encoding
+ * preserves the exact key strings; only JSON framing whitespace is newly formatted.
+ * Existing destinations, including symlinks and special files, are never replaced.
+ *
+ * @param {{archivePath: string, outputPath: string, passphrase: string}} options
+ * @returns {{outputPath: string, fingerprint: string}}
+ */
+export function restoreIdentity({ archivePath, outputPath, passphrase }) {
+  const identity = verifyIdentityBackup({ archivePath, passphrase });
+  publishNewFile(outputPath, `${JSON.stringify(identity, null, 2)}\n`, "restore output");
+  return { outputPath, fingerprint: fingerprint(identity.publicKey) };
 }
