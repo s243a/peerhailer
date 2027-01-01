@@ -7,12 +7,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { createCipheriv, scryptSync } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,9 +28,10 @@ import {
   BACKUP_LIMITS,
   BACKUP_VERSION,
   createIdentityBackup,
+  restoreIdentity,
   verifyIdentityBackup,
 } from "../src/identityBackup.js";
-import { fingerprint, generateIdentity } from "../src/identity.js";
+import { defaultIdentityPath, fingerprint, generateIdentity, readCompleteIdentity } from "../src/identity.js";
 
 const CLI = fileURLToPath(new URL("../bin/hail.js", import.meta.url));
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -178,8 +182,14 @@ def wait_for(needle, seconds):
 try:
     env = dict(os.environ)
     env["EXPECT_ID"] = ""
+    kind = config.get("kind", "backup")
+    args = (
+        [node, cli, "--state", config["statePath"], "identity", "restore", config["archivePath"], config["outputPath"]]
+        if kind == "restore"
+        else [node, cli, "--state", config["statePath"], "identity", "backup", config["outputPath"]]
+    )
     child = subprocess.Popen(
-        [node, cli, "--state", config["statePath"], "identity", "backup", config["outputPath"]],
+        args,
         cwd=config["cwd"],
         env=env,
         stdin=slave,
@@ -188,18 +198,22 @@ try:
         close_fds=True,
         start_new_session=True,
     )
-    result["sawFirst"] = wait_for(b"New backup passphrase: ", 10)
+    first_prompt = b"Backup passphrase: " if kind == "restore" else b"New backup passphrase: "
+    result["sawFirst"] = wait_for(first_prompt, 10)
     if not result["sawFirst"]:
         raise RuntimeError("first hidden prompt did not appear")
 
-    # Both lines are deliberately supplied together. Split the first non-ASCII
-    # code point between writes to exercise incremental UTF-8 decoding too.
-    payload = (config["passphrase"] + "\r\n" + config["passphrase"] + "\r\n").encode("utf-8")
+    # Entries are deliberately supplied together. Split the first non-ASCII code
+    # point between writes to exercise incremental UTF-8 decoding too.
+    entries = [config["passphrase"]]
+    if kind != "restore":
+        entries.append(config["passphrase"])
+    payload = ("\r\n".join(entries) + "\r\n").encode("utf-8")
     split = next((index + 1 for index, byte in enumerate(payload) if byte >= 128), len(payload))
     os.write(master, payload[:split])
     pump(0.05)
     os.write(master, payload[split:])
-    result["sawRepeat"] = wait_for(b"Repeat backup passphrase: ", 10)
+    result["sawRepeat"] = True if kind == "restore" else wait_for(b"Repeat backup passphrase: ", 10)
 
     deadline = time.monotonic() + 15
     while child.poll() is None and time.monotonic() < deadline:
@@ -230,7 +244,7 @@ finally:
 print(json.dumps(result))
 `;
 
-function ptyBackup(value, passphrase) {
+function ptyBackup(value, passphrase, kind = "backup") {
   return new Promise((resolve, reject) => {
     const child = spawn("python3", ["-c", PTY_HELPER, process.execPath, CLI], {
       cwd: REPO,
@@ -263,7 +277,9 @@ function ptyBackup(value, passphrase) {
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify({
       cwd: REPO,
+      kind,
       statePath: value.statePath,
+      archivePath: value.archivePath ?? value.outputPath,
       outputPath: value.outputPath,
       passphrase,
     }));
@@ -674,5 +690,375 @@ test("authenticated archives containing invalid identity payloads still fail str
       );
     });
   }
+  assertFixtureUntouched(value);
+});
+
+
+function runRestore(archivePath, outputPath, statePath, passphrase = PASS, timeoutMs = 15_000) {
+  return command(["identity", "restore", archivePath, outputPath, "--state", statePath], {
+    input: `${passphrase}\n`,
+    timeoutMs,
+  });
+}
+
+function assertNoTemporaryOutput(directory) {
+  assert.equal(
+    readdirSync(directory).some((entry) => entry.includes(".tmp-")),
+    false,
+    `temporary output left in ${directory}`,
+  );
+}
+
+test("restore writes a new 0600 plaintext identity with exact PEM text and no state effects", async (t) => {
+  const generated = generateIdentity();
+  const identity = {
+    ...generated,
+    publicKey: rewrapPublicPem(generated.publicKey, 19, "\r\n"),
+    sealPublicKey: rewrapPublicPem(generated.sealPublicKey, 31, "\n"),
+  };
+  const value = fixture(t, identity);
+  createArchive(value);
+  const archiveBytes = readFileSync(value.outputPath, "utf8");
+  const destination = join(value.dir, "restored-identity.json");
+
+  const result = await runRestore(value.outputPath, destination, value.statePath);
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.stdout, /restored offline identity to new plaintext file/);
+  assert.ok(result.stdout.includes(fingerprint(identity.publicKey)));
+  assertNoSecrets(result, value.identity);
+  assert.equal(readFileSync(value.outputPath, "utf8"), archiveBytes, "source archive changed");
+
+  const body = readFileSync(destination, "utf8");
+  const restored = JSON.parse(body);
+  assert.deepEqual(restored, identity);
+  assert.equal(restored.publicKey, identity.publicKey, "public PEM text was reformatted");
+  assert.equal(restored.sealPublicKey, identity.sealPublicKey, "sealing PEM text was reformatted");
+  assert.equal(restored.privateKey, identity.privateKey);
+  assert.equal(restored.sealPrivateKey, identity.sealPrivateKey);
+  assert.equal(fingerprint(restored.publicKey), fingerprint(identity.publicKey));
+  assert.deepEqual(readCompleteIdentity(destination), identity, "strict offline reader refused restored identity");
+  if (process.platform !== "win32") assert.equal(statSync(destination).mode & 0o777, 0o600);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("a real PTY hides restore input, restores the terminal, and writes a verifiable identity", {
+  skip: PTY_AVAILABLE ? false : "requires python3 and a POSIX pseudo-terminal",
+}, async (t) => {
+  const value = fixture(t);
+  const passphrase = "RESTORE-PTY-NO-ECHO-päss🐎秘密";
+  createArchive(value, value.outputPath, passphrase);
+  const archiveBytes = readFileSync(value.outputPath, "utf8");
+  const destination = join(value.dir, "restored-by-pty.json");
+  const control = await ptyBackup(
+    { ...value, archivePath: value.outputPath, outputPath: destination },
+    passphrase,
+    "restore",
+  );
+  assert.equal(control.helperError, undefined, control.helperError);
+  assert.equal(control.sawFirst, true, "the restore hidden prompt did not appear");
+  assert.equal(control.echoed, false, "the restore passphrase was echoed");
+  assert.equal(control.timedOut, false, "interactive restore did not exit");
+  assert.equal(control.childCode, 0, "interactive restore failed in the PTY");
+  assert.equal(control.terminalRestored, true, "the terminal's local flags were not restored");
+  assert.equal(readFileSync(value.outputPath, "utf8"), archiveBytes);
+  assert.deepEqual(readCompleteIdentity(destination), value.identity);
+  assert.equal(fingerprint(readCompleteIdentity(destination).publicKey), fingerprint(value.identity.publicKey));
+  if (process.platform !== "win32") assert.equal(statSync(destination).mode & 0o777, 0o600);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore rejects a wrong passphrase without creating output or leaking secrets", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const archiveBytes = readFileSync(value.outputPath, "utf8");
+  const destination = join(value.dir, "must-not-exist.json");
+
+  const result = await runRestore(value.outputPath, destination, value.statePath, WRONG_PASS);
+  assert.notEqual(result.code, 0, result.out);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /wrong passphrase or corrupt backup/);
+  assertNoSecrets(result, value.identity);
+  assert.equal(existsSync(destination), false);
+  assert.equal(readFileSync(value.outputPath, "utf8"), archiveBytes);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore reuses bounded piped input rules and never accepts a second confirmation line", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const destination = join(value.dir, "piped-must-not-exist.json");
+  const result = await command(
+    ["identity", "restore", value.outputPath, destination, "--state", value.statePath],
+    { input: `${PASS}\n${PASS}\n` },
+  );
+  assert.notEqual(result.code, 0, result.out);
+  assert.equal(result.stdout, "");
+  assertNoSecrets(result, value.identity);
+  assert.equal(existsSync(destination), false);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore rejects authenticated-field tampering before opening a destination", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const original = JSON.parse(readFileSync(value.outputPath, "utf8"));
+  const cases = [
+    ["ciphertext", (archive) => (archive.ciphertext = flipBase64(archive.ciphertext))],
+    ["authentication tag", (archive) => (archive.cipher.tag = flipBase64(archive.cipher.tag))],
+    ["IV", (archive) => (archive.cipher.iv = flipBase64(archive.cipher.iv))],
+    ["KDF work factor", (archive) => (archive.kdf.N = 2 ** 16)],
+  ];
+  for (const [name, mutate] of cases) {
+    await t.test(name, async (t) => {
+      const dir = scratch(t);
+      const archive = structuredClone(original);
+      mutate(archive);
+      const archivePath = join(dir, "tampered.json");
+      const destination = join(dir, "restored.json");
+      writeFileSync(archivePath, JSON.stringify(archive));
+      assert.throws(
+        () => restoreIdentity({ archivePath, outputPath: destination, passphrase: PASS }),
+        /wrong passphrase or corrupt backup/,
+      );
+      assert.equal(existsSync(destination), false);
+      assertNoTemporaryOutput(dir);
+      assertFixtureUntouched(value);
+    });
+  }
+});
+
+test("restore refuses authenticated payloads that are not complete matching Ed25519/X25519 identities", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const original = JSON.parse(readFileSync(value.outputPath, "utf8"));
+  const other = generateIdentity();
+  const cases = [
+    ["legacy identity", { publicKey: value.identity.publicKey, privateKey: value.identity.privateKey }],
+    [
+      "half a sealing pair",
+      {
+        publicKey: value.identity.publicKey,
+        privateKey: value.identity.privateKey,
+        sealPublicKey: value.identity.sealPublicKey,
+      },
+    ],
+    ["mismatched signing pair", { ...value.identity, publicKey: other.publicKey }],
+    ["mismatched sealing pair", { ...value.identity, sealPublicKey: other.sealPublicKey }],
+    ["public PEM with appended private material", {
+      ...value.identity,
+      publicKey: `${value.identity.publicKey}\n${value.identity.privateKey}`,
+    }],
+    ["extra payload field", { ...value.identity, unexpected: "not part of version 1" }],
+    ["non-object payload", null],
+  ];
+  for (const [name, payload] of cases) {
+    await t.test(name, async (t) => {
+      const dir = scratch(t);
+      const archivePath = join(dir, "invalid-payload.json");
+      const destination = join(dir, "must-not-exist.json");
+      writeFileSync(archivePath, JSON.stringify(resealPayload(original, payload)));
+      assert.throws(
+        () => restoreIdentity({ archivePath, outputPath: destination, passphrase: PASS }),
+        /complete valid identity|payload must contain exactly|payload must be an object/,
+      );
+      assert.equal(existsSync(destination), false, `${name} wrote a destination`);
+      assertNoTemporaryOutput(dir);
+      assertFixtureUntouched(value);
+    });
+  }
+});
+
+test("restore refuses existing regular files, symlinks, directories, and FIFO destinations", async (t) => {
+  await t.test("regular file", async (t) => {
+    const value = fixture(t);
+    createArchive(value);
+    const destination = join(value.dir, "existing-restored.json");
+    const sentinel = "existing plaintext or unrelated file\n";
+    writeFileSync(destination, sentinel, { mode: 0o600 });
+    const result = await runRestore(value.outputPath, destination, value.statePath);
+    assert.notEqual(result.code, 0, result.out);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /restore output .* already exists; refusing to overwrite/);
+    assertNoSecrets(result, value.identity);
+    assert.equal(readFileSync(destination, "utf8"), sentinel);
+    assertNoTemporaryOutput(value.dir);
+    assertFixtureUntouched(value);
+  });
+
+  if (process.platform !== "win32") {
+    await t.test("symlink to an existing file", async (t) => {
+      const value = fixture(t);
+      createArchive(value);
+      const target = join(value.dir, "symlink-target");
+      const destination = join(value.dir, "restore-symlink");
+      writeFileSync(target, "symlink target sentinel\n");
+      symlinkSync(target, destination);
+      const result = await runRestore(value.outputPath, destination, value.statePath);
+      assert.notEqual(result.code, 0, result.out);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /restore output .* already exists; refusing to overwrite/);
+      assertNoSecrets(result, value.identity);
+      assert.equal(lstatSync(destination).isSymbolicLink(), true);
+      assert.equal(readlinkSync(destination), target);
+      assert.equal(readFileSync(target, "utf8"), "symlink target sentinel\n");
+      assertNoTemporaryOutput(value.dir);
+      assertFixtureUntouched(value);
+    });
+
+    await t.test("dangling symlink", async (t) => {
+      const value = fixture(t);
+      createArchive(value);
+      const target = join(value.dir, "missing-symlink-target");
+      const destination = join(value.dir, "restore-dangling-symlink");
+      symlinkSync(target, destination);
+      const result = await runRestore(value.outputPath, destination, value.statePath);
+      assert.notEqual(result.code, 0, result.out);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /restore output .* already exists; refusing to overwrite/);
+      assertNoSecrets(result, value.identity);
+      assert.equal(lstatSync(destination).isSymbolicLink(), true);
+      assert.equal(existsSync(target), false, "dangling symlink target was created");
+      assertNoTemporaryOutput(value.dir);
+      assertFixtureUntouched(value);
+    });
+
+    await t.test("directory destination", async (t) => {
+      const value = fixture(t);
+      createArchive(value);
+      const destination = join(value.dir, "existing-directory");
+      mkdirSync(destination);
+      const result = await runRestore(value.outputPath, destination, value.statePath);
+      assert.notEqual(result.code, 0, result.out);
+      assert.match(result.stderr, /restore output .* already exists; refusing to overwrite/);
+      assertNoSecrets(result, value.identity);
+      assert.equal(lstatSync(destination).isDirectory(), true);
+      assert.deepEqual(readdirSync(destination), []);
+      assertNoTemporaryOutput(value.dir);
+      assertFixtureUntouched(value);
+    });
+
+    await t.test("FIFO destination", async (t) => {
+      const value = fixture(t);
+      createArchive(value);
+      const destination = join(value.dir, "existing-fifo");
+      assert.equal(spawnSync("mkfifo", [destination]).status, 0);
+      const result = await runRestore(value.outputPath, destination, value.statePath, PASS, 2_000);
+      assert.notEqual(result.code, 0, result.out);
+      assert.match(result.stderr, /restore output .* already exists; refusing to overwrite/);
+      assertNoSecrets(result, value.identity);
+      assert.equal(lstatSync(destination).isFIFO(), true);
+      assertNoTemporaryOutput(value.dir);
+      assertFixtureUntouched(value);
+    });
+  }
+});
+
+test("restore refuses the default live identity path and never creates a missing state directory", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const currentLive = await runRestore(value.outputPath, value.identityPath, value.statePath);
+  assert.notEqual(currentLive.code, 0, currentLive.out);
+  assert.match(currentLive.stderr, /default live identity path/);
+  assert.equal(currentLive.stdout, "");
+  assertNoSecrets(currentLive, value.identity);
+  assertFixtureUntouched(value);
+
+  const missingState = join(value.dir, "never-created", "nested", "directory.json");
+  const liveDefault = defaultIdentityPath(missingState);
+  const refused = await runRestore(value.outputPath, liveDefault, missingState);
+  assert.notEqual(refused.code, 0, refused.out);
+  assert.match(refused.stderr, /default live identity path/);
+  assert.equal(existsSync(liveDefault), false);
+  assert.equal(existsSync(dirname(missingState)), false, "restore created the live state directory");
+
+  const offlineDestination = join(value.dir, "offline-despite-missing-state.json");
+  const succeeded = await runRestore(value.outputPath, offlineDestination, missingState);
+  assert.equal(succeeded.code, 0, succeeded.out);
+  assertNoSecrets(succeeded, value.identity);
+  assert.deepEqual(readCompleteIdentity(offlineDestination), value.identity);
+  assert.equal(existsSync(dirname(missingState)), false, "successful restore created the state directory");
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("concurrent restorations atomically elect one winner and clean up the loser", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const destination = join(value.dir, "concurrently-restored.json");
+  const results = await Promise.all([
+    runRestore(value.outputPath, destination, value.statePath),
+    runRestore(value.outputPath, destination, value.statePath),
+  ]);
+  assert.deepEqual(results.map((result) => result.code).sort(), [0, 1]);
+  const loser = results.find((result) => result.code !== 0);
+  assert.match(loser.stderr, /restore output .* already exists; refusing to overwrite/);
+  assert.equal(loser.stdout, "");
+  for (const result of results) assertNoSecrets(result, value.identity);
+  assert.deepEqual(readCompleteIdentity(destination), value.identity);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("publication open and link failures leave no partial output or owned temporary files", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+
+  const missingParent = join(value.dir, "missing-output-parent");
+  const unavailable = join(missingParent, "identity.json");
+  const openFailure = await runRestore(value.outputPath, unavailable, value.statePath);
+  assert.notEqual(openFailure.code, 0, openFailure.out);
+  assert.equal(openFailure.stdout, "");
+  assertNoSecrets(openFailure, value.identity);
+  assert.equal(existsSync(missingParent), false, "restore created a missing output parent");
+  assertNoTemporaryOutput(value.dir);
+
+  // Existing destinations fail at linkSync, after this invocation has opened,
+  // chmodded, written, fsynced, and closed its temporary file. The loser cleanup
+  // path is therefore exercised, not merely preflight destination refusal.
+  const linkFailureDestination = join(value.dir, "link-failure-sentinel.json");
+  const sentinel = "must survive link failure\n";
+  writeFileSync(linkFailureDestination, sentinel);
+  const linkFailure = await runRestore(value.outputPath, linkFailureDestination, value.statePath);
+  assert.notEqual(linkFailure.code, 0, linkFailure.out);
+  assert.match(linkFailure.stderr, /already exists; refusing to overwrite/);
+  assert.equal(readFileSync(linkFailureDestination, "utf8"), sentinel);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore rejects a writerless FIFO archive without blocking or publishing", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const value = fixture(t);
+  const fifo = join(value.dir, "restore-archive.fifo");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  const destination = join(value.dir, "must-not-exist-from-fifo.json");
+  const result = await runRestore(fifo, destination, value.statePath, PASS, 2_000);
+  assert.notEqual(result.code, 0, result.out);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /identity backup must be a regular file/);
+  assertNoSecrets(result, value.identity);
+  assert.equal(existsSync(destination), false);
+  assert.equal(lstatSync(fifo).isFIFO(), true);
+  assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore keeps the shared archive resource bound before decryption", async (t) => {
+  const value = fixture(t);
+  const archivePath = join(value.dir, "oversized-restore-archive.json");
+  writeFileSync(archivePath, " ".repeat(BACKUP_LIMITS.archiveBytes + 1));
+  const destination = join(value.dir, "oversized-must-not-exist.json");
+  const result = await runRestore(archivePath, destination, value.statePath);
+  assert.notEqual(result.code, 0, result.out);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /identity backup exceeds 65536 bytes/);
+  assertNoSecrets(result, value.identity);
+  assert.equal(existsSync(destination), false);
+  assertNoTemporaryOutput(value.dir);
   assertFixtureUntouched(value);
 });
