@@ -15,6 +15,7 @@
  *   hail id                        print this machine's public key
  *   hail identity backup <output>  encrypt an existing identity, without state writes
  *   hail identity verify <archive> verify an encrypted backup offline
+ *   hail identity restore <archive> <output>  restore to a new plaintext offline file
  *   hail daemon [--port N]         answer hails from other machines
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -87,12 +88,13 @@ try {
 const [command, ...rest] = positional;
 const statePath = typeof flags.state === "string" ? flags.state : defaultStatePath();
 
-// Offline identity backup is deliberately dispatched before loadState, loadIdentity,
-// createDirectory, or the startup persist below. These commands can neither mint or
-// migrate an identity nor alter directory/trust state, and they never start a daemon.
+// Offline identity backup, verification, and new-path restoration are dispatched
+// before loadState, loadIdentity, createDirectory, or the startup persist below.
+// They never read the default identity for restore, alter directory/trust state,
+// or start a daemon.
 if (command === "identity") {
   try {
-    await runIdentityBackupCommand({ action: rest[0], archivePath: rest[1], statePath });
+    await runIdentityBackupCommand({ action: rest[0], archivePath: rest[1], outputPath: rest[2], statePath });
   } catch (cause) {
     fail(cause instanceof Error ? cause.message : String(cause));
   }
