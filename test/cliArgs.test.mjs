@@ -191,8 +191,8 @@ test("tunnels: add takes name + address; --exit-token is a valued string", () =>
   assert.deepEqual(add.positional, ["tunnels", "add", "acp", "127.0.0.1:9100"]);
   assert.equal(add.flags["exit-token"], "sekret-token");
   assert.deepEqual(of("tunnels").positional, ["tunnels"]); // bare → lenient listing
-  assert.throws(() => of("tunnels add acp"), /missing argument: address/);
   assert.throws(() => of("tunnels add acp 127.0.0.1:9100 --bogus"), /unknown option --bogus/);
+  assert.throws(() => of("tunnels add acp"), /missing argument: address/);
 });
 
 test("files: flat positionals peer/share/action + optional path/localfile; no options", () => {

@@ -138,7 +138,7 @@ an identity payload:
 | Offline backup source identity | At most 65,536 bytes before JSON parsing. |
 | Decrypted identity / ciphertext | At most 16,384 bytes, and ciphertext is nonempty. |
 | Passphrase | Nonempty; at most 1,024 UTF-8 bytes. |
-| Salt / IV / authentication tag | Exactly 16 / 12 / 16 decoded bits. |
+| Salt / IV / authentication tag | Exactly 16 / 12 / 16 decoded bytes. |
 | scrypt `N` | Power of two from 2^14 through 2^17. |
 | scrypt `r` / `p` | `r` from 1 through 16; `p` from 1 through 4. |
 | Combined scrypt work | `N * r * p <= 2^20`. |
