@@ -3,7 +3,7 @@
  * process is disposable; no live identity, user state, network or daemon is used.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createCipheriv, scryptSync } from "node:crypto";
 import {
   existsSync,
@@ -40,7 +40,7 @@ function scratch(t) {
   return dir;
 }
 
-function command(args, { input = "", env = {} } = {}) {
+function command(args, { input = "", env = {}, timeoutMs = 15_000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd: REPO,
@@ -52,7 +52,7 @@ function command(args, { input = "", env = {} } = {}) {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error(`offline command timed out:\n${stdout}${stderr}`));
-    }, 15_000);
+    }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => (stdout += chunk));
@@ -122,6 +122,154 @@ function flipBase64(value) {
   return decoded.toString("base64");
 }
 
+const PTY_AVAILABLE = process.platform !== "win32" && spawnSync("python3", ["-c", ""], { stdio: "ignore" }).status === 0;
+
+// A Python-standard-library PTY harness keeps this regression dependency-free on
+// POSIX CI. The disposable passphrase and paths arrive on the helper's stdin, not
+// in its argv. The helper returns status only, never the terminal transcript.
+const PTY_HELPER = String.raw`
+import errno
+import json
+import os
+import pty
+import select
+import subprocess
+import sys
+import termios
+import time
+
+config = json.load(sys.stdin)
+node, cli = sys.argv[1:3]
+master, slave = pty.openpty()
+initial_flags = termios.tcgetattr(slave)[3]
+transcript = bytearray()
+child = None
+timed_out = False
+result = {}
+
+def pump(wait):
+    deadline = time.monotonic() + wait
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        ready = select.select([master], [], [], remaining)[0]
+        if not ready:
+            return
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                return
+            raise
+        if not chunk:
+            return
+        transcript.extend(chunk)
+        if time.monotonic() >= deadline:
+            return
+
+def wait_for(needle, seconds):
+    deadline = time.monotonic() + seconds
+    while needle not in transcript and child.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        pump(min(0.1, remaining))
+    return needle in transcript
+
+try:
+    env = dict(os.environ)
+    env["EXPECT_ID"] = ""
+    child = subprocess.Popen(
+        [node, cli, "--state", config["statePath"], "identity", "backup", config["outputPath"]],
+        cwd=config["cwd"],
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        start_new_session=True,
+    )
+    result["sawFirst"] = wait_for(b"New backup passphrase: ", 10)
+    if not result["sawFirst"]:
+        raise RuntimeError("first hidden prompt did not appear")
+
+    # Both lines are deliberately supplied together. Split the first non-ASCII
+    # code point between writes to exercise incremental UTF-8 decoding too.
+    payload = (config["passphrase"] + "\r\n" + config["passphrase"] + "\r\n").encode("utf-8")
+    split = next((index + 1 for index, byte in enumerate(payload) if byte >= 128), len(payload))
+    os.write(master, payload[:split])
+    pump(0.05)
+    os.write(master, payload[split:])
+    result["sawRepeat"] = wait_for(b"Repeat backup passphrase: ", 10)
+
+    deadline = time.monotonic() + 15
+    while child.poll() is None and time.monotonic() < deadline:
+        pump(0.1)
+    if child.poll() is None:
+        timed_out = True
+        child.kill()
+    child.wait()
+    pump(0.2)
+
+    secret = config["passphrase"].encode("utf-8")
+    marker = b"PTY-NO-ECHO-"
+    result.update({
+        "childCode": child.returncode,
+        "echoed": secret in transcript or marker in transcript,
+        "terminalRestored": termios.tcgetattr(slave)[3] == initial_flags,
+    })
+except Exception as exc:
+    result["helperError"] = type(exc).__name__ + ": " + str(exc)
+finally:
+    if child is not None and child.poll() is None:
+        child.kill()
+        child.wait()
+    result["timedOut"] = timed_out
+    os.close(master)
+    os.close(slave)
+
+print(json.dumps(result))
+`;
+
+function ptyBackup(value, passphrase) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", ["-c", PTY_HELPER, process.execPath, CLI], {
+      cwd: REPO,
+      env: { ...process.env, EXPECT_ID: "" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("PTY control timed out"));
+    }, 30_000);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.once("error", (cause) => {
+      clearTimeout(timer);
+      reject(cause);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return reject(new Error(`PTY helper exited ${code}: ${stderr}`));
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (cause) {
+        reject(cause);
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({
+      cwd: REPO,
+      statePath: value.statePath,
+      outputPath: value.outputPath,
+      passphrase,
+    }));
+  });
+}
+
 test("backup and verify round-trip exact alternate PEM text without state or secret side effects", async (t) => {
   const generated = generateIdentity();
   const identity = {
@@ -166,6 +314,77 @@ test("backup and verify round-trip exact alternate PEM text without state or sec
   assert.ok(check.stdout.includes(expectedFingerprint));
   assertNoSecrets(check, identity);
   assertFixtureUntouched(value);
+});
+
+test("a real PTY hides both UTF-8 entries, preserves buffered confirmation, restores the terminal, and verifies", {
+  skip: PTY_AVAILABLE ? false : "requires python3 and a POSIX pseudo-terminal",
+}, async (t) => {
+  const value = fixture(t);
+  const passphrase = "PTY-NO-ECHO-päss🐎秘密";
+  const control = await ptyBackup(value, passphrase);
+  assert.equal(control.helperError, undefined, control.helperError);
+  assert.equal(control.sawFirst, true, "the first hidden prompt did not appear");
+  assert.equal(control.sawRepeat, true, "the confirmation prompt did not appear");
+  assert.equal(control.echoed, false, "the terminal echoed a passphrase entry or its unique marker");
+  assert.equal(control.timedOut, false, "interactive backup did not exit");
+  assert.equal(control.childCode, 0, "interactive backup failed in the PTY");
+  assert.equal(control.terminalRestored, true, "the terminal's local flags were not restored");
+  assert.equal(existsSync(value.outputPath), true, "interactive backup created no archive");
+  assert.deepEqual(verifyIdentityBackup({ archivePath: value.outputPath, passphrase }), value.identity);
+
+  const checked = await command(["identity", "verify", value.outputPath, "--state", value.statePath], {
+    input: `${passphrase}\n`,
+  });
+  assert.equal(checked.code, 0, checked.out);
+  assertNoSecrets(checked, value.identity, [passphrase]);
+  assertFixtureUntouched(value);
+});
+
+test("verification rejects a writerless FIFO archive without blocking", { skip: process.platform === "win32" }, async (t) => {
+  const value = fixture(t);
+  const fifo = join(value.dir, "archive.fifo");
+  const made = spawnSync("mkfifo", [fifo]);
+  assert.equal(made.status, 0, "could not create disposable FIFO");
+  const result = await command(["identity", "verify", fifo, "--state", value.statePath], {
+    input: `${PASS}\n`,
+    timeoutMs: 2_000,
+  });
+  assert.notEqual(result.code, 0, result.out);
+  assert.match(result.stderr, /identity backup must be a regular file/);
+  assertNoSecrets(result, value.identity);
+  assertFixtureUntouched(value);
+});
+
+test("creation rejects a writerless FIFO source identity without blocking or publishing", { skip: process.platform === "win32" }, async (t) => {
+  const value = fixture(t);
+  rmSync(value.identityPath);
+  const made = spawnSync("mkfifo", [value.identityPath]);
+  assert.equal(made.status, 0, "could not create disposable FIFO");
+  const result = await command(["identity", "backup", value.outputPath, "--state", value.statePath], {
+    input: `${PASS}\n${PASS}\n`,
+    timeoutMs: 2_000,
+  });
+  assert.notEqual(result.code, 0, result.out);
+  assert.match(result.stderr, /offline identity must be a regular file/);
+  assertNoSecrets(result, value.identity);
+  assert.equal(existsSync(value.outputPath), false);
+  assert.equal(readFileSync(value.statePath, "utf8"), value.stateBytes);
+  assert.equal(readdirSync(value.dir).some((entry) => entry.includes(".tmp-")), false);
+});
+
+test("the offline source identity read is bounded before JSON parsing", async (t) => {
+  const value = fixture(t);
+  const oversized = " ".repeat(BACKUP_LIMITS.archiveBytes + 1);
+  writeFileSync(value.identityPath, oversized);
+  const result = await command(["identity", "backup", value.outputPath, "--state", value.statePath], {
+    input: `${PASS}\n${PASS}\n`,
+  });
+  assert.notEqual(result.code, 0, result.out);
+  assert.match(result.stderr, /offline identity exceeds 65536 bytes/);
+  assertNoSecrets(result, value.identity);
+  assert.equal(readFileSync(value.identityPath, "utf8"), oversized);
+  assert.equal(existsSync(value.outputPath), false);
+  assert.equal(readFileSync(value.statePath, "utf8"), value.stateBytes);
 });
 
 test("wrong passphrase fails closed without output, archive changes, or state changes", async (t) => {
