@@ -61,6 +61,20 @@ both land under `%APPDATA%`. The directory is plain JSON, small enough to read
 and diff by hand, which matters for a tool whose bad day looks like "nothing
 answers and I cannot tell why".
 
+An existing identity can also be copied into an encrypted, offline backup and
+verified without initializing, migrating, or changing any node state:
+
+```sh
+node bin/hail.js identity backup ./node.backup.json
+node bin/hail.js identity verify ./node.backup.json
+```
+
+Passphrases are read only from stdin, never from command-line options. The output
+is a new no-overwrite file; verification reports only the public fingerprint. The
+format, resource bounds, platform limitations, and the unrecoverable consequence
+of losing the passphrase are in [docs/identity-backup.md](identity-backup.md).
+There is deliberately no restore command in this slice.
+
 ## Admitting a peer
 
 A peer is a key; the name is a label. So admitting means adding the key:

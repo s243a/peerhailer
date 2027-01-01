@@ -176,6 +176,14 @@ export const COMMANDS = {
   name: { positionals: ["newname"], options: {} },
   // Print this machine's public key (`hail id > sol.pub`). No args.
   id: { positionals: [], options: {} },
+  // Offline backup/recovery primitives. No passphrase option exists by design:
+  // secrets arrive only on stdin. The handler runs before normal state loading.
+  identity: {
+    actions: {
+      backup: { positionals: ["output"], options: {} },
+      verify: { positionals: ["archive"], options: {} },
+    },
+  },
   // Drop a peer/candidate from the directory.
   forget: { positionals: ["name"], options: {} },
   // Directory summaries; neither reads a flag or positional.

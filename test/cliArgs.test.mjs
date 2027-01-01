@@ -221,6 +221,18 @@ test("id / status / peers: no positionals, no options", () => {
   }
 });
 
+test("identity: backup/verify take one archive path and never a passphrase option", () => {
+  assert.deepEqual(of("identity backup node.backup").positional, ["identity", "backup", "node.backup"]);
+  assert.deepEqual(of("identity verify node.backup").positional, ["identity", "verify", "node.backup"]);
+  assert.throws(() => of("identity backup"), /missing argument: output/);
+  assert.throws(() => of("identity verify"), /missing argument: archive/);
+  assert.throws(() => of("identity verify node.backup extra"), /unexpected extra argument: extra/);
+  assert.throws(() => of("identity backup node.backup --password not-a-real-secret"), /unknown option --password/);
+  assert.throws(() => of("identity verify node.backup --passphrase not-a-real-secret"), /unknown option --passphrase/);
+  assert.match(helpFor("identity"), /hail identity backup <output>/);
+  assert.match(helpFor("identity"), /hail identity verify <archive>/);
+});
+
 test("forget: one required positional (the peer name)", () => {
   assert.deepEqual(of("forget bob").positional, ["forget", "bob"]);
   assert.throws(() => of("forget"), /missing argument: name/);
