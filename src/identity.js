@@ -515,7 +515,7 @@ export function loadIdentity(
 
 /**
  * Write a complete temporary identity, ready for an atomic rename or link.
- * @param {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey?: string}} identity
+ * @param {{publicKey: string, privateKey: string, sealPublicKey?: string, sealPrivateKey?: string}} identity
  * @param {string} path
  */
 function writeTemporaryIdentity(identity, path) {
@@ -548,7 +548,7 @@ function createIdentity(identity, path) {
 }
 
 /**
- * @param {{publicKey: string, privateKey: string, sealPublicKey: string, sealPrivateKey?: string}} identity
+ * @param {{publicKey: string, privateKey: string, sealPublicKey?: string, sealPrivateKey?: string}} identity
  * @param {string} [path]
  */
 export function saveIdentity(identity, path = defaultIdentityPath()) {
