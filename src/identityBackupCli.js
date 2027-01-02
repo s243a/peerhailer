@@ -1,15 +1,8 @@
-/**
- * CLI-only passphrase handling for offline identity backups. Keeping this apart
- * from the archive implementation makes it harder for a library caller to mistake
- * a passphrase for printable output. Passphrases arrive on stdin, never in argv.
- *
- * @module identityBackupCli
- */
 import { StringDecoder } from "node:string_decoder";
-import { resolve } from "node:path";
 
 import { defaultIdentityPath, fingerprint } from "./identity.js";
 import {
+  assertOfflineRestoreDestination,
   BACKUP_FORMAT,
   BACKUP_LIMITS,
   BACKUP_VERSION,
@@ -178,11 +171,11 @@ export async function runIdentityBackupCommand({ action, archivePath, outputPath
     return;
   }
   if (action === "restore" && archivePath && outputPath) {
-    if (resolve(outputPath) === resolve(defaultIdentityPath(statePath))) {
-      throw new Error("refusing to restore to the default live identity path; choose a new offline output path");
-    }
+    // Fail closed before prompting for a passphrase on a non-staging destination;
+    // restoreIdentity applies the same policy again at the library boundary.
+    assertOfflineRestoreDestination(outputPath, { statePath });
     const passphrase = await readPassphrase(false);
-    const result = restoreIdentity({ archivePath, outputPath, passphrase });
+    const result = restoreIdentity({ archivePath, outputPath, passphrase, statePath });
     process.stdout.write(`restored offline identity to new plaintext file: ${result.outputPath}\nidentity: ${result.fingerprint}\n`);
     return;
   }
