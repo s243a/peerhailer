@@ -297,3 +297,23 @@ trust attached to it.
 
 Live identity installation, rotation, network transfer, encrypted live identity
 storage, and any new default behavior remain outside this slice.
+
+## Relationship to machine-local encryption at rest
+
+Portable passphrase backups and machine-local encrypted storage at rest solve
+different problems and use deliberately separate formats:
+
+- **This document's archives** (`peerhailer-identity-backup` v1, scrypt + AES-256-GCM)
+  are **portable across machines** with a passphrase and restore (via #62) only to an
+  offline **plaintext staging file** — never over a live `identity.json`. They are
+  also the recommended **recovery anchor** before converting a live node to
+  machine-local encrypted storage, because OS-provider-wrapped keys can be lost
+  (Windows DPAPI profile/password reset, deleted Keychain item, uninstalled keyring
+  or Termux:API app) where no passphrase can recover the DEK.
+- **Machine-local storage at rest** (`peerhailer-identity-at-rest` v1, designed in
+  `docs/identity-at-rest.md`, unwired prototype in `src/identityAtRest.js`) wraps a
+  fresh random DEK per seal through an OS provider (login-unlocked key store in the
+  target posture, passwordless at startup) and is **bound to one machine/user
+  provider** rather than a portable passphrase. Neither format decrypts as the
+  other, and neither #61 nor #62 activates at-rest encryption or changes
+  `loadIdentity`.

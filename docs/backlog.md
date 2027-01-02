@@ -318,58 +318,74 @@ roadmap is shared, not scattered across PR threads.
   reassembly (total-block count capped and verified from block 1, receive window, timeout,
   per-sender and global in-flight caps). Until then a routed body is capped at 700 kB and every
   send pays a full route search. See `docs/routing.md` "Stage 1.5".
-- **TODO** — `[deferred]` **Identity persistence + encryption at rest.** The private key lives at
-  `<statedir>/identity.json`, **plaintext (mode 600)**, and on a **missing file (ENOENT) is silently
-  regenerated** — only a stderr `log` line, no warning or refusal (`loadIdentity` in `src/identity.js`).
-  So a fresh, moved, cleaned, or wrong-`--home` state dir mints a *new* identity, which every peer that
-  pinned the old key then rejects with `TLS pin failed`. We hit this live: a Puppy node's key rotated
-  `BvXN7…` → `z7R3j…` across a rebuild, breaking A's pin. (The non-ENOENT read-error path already fails
-  safe — it throws rather than overwrite a key it merely failed to read — so the gap is narrowly the
-  ENOENT→generate branch.) Two parts, likely one feature:
-  (a) **Rotation-safety / portability** — a way to export/back up and re-import an identity (so a node
-  keeps its key across a rebuild or a move to another machine), and a *loud* signal on that ENOENT
-  branch — a warning, or an opt-in `--refuse-new-identity` for an established node — so a daemon that is
-  about to generate a brand-new identity instead of loading an existing one says so, and silent rotation
-  stops being the default surprise. A stable key is what makes every pin, seal marker, and route grant
-  survive a restart.
-  (b) **Encryption at rest — target: encrypted by default, passwordless by default.** `identity.json` is
-  a plaintext secret in a directory people are invited to `cat`, and mode 600 is weak where it counts (the
-  Windows/NTFS ACL caveat in `src/identity.js`'s header). **Threat-model honesty first:** a passphrase
-  wrap protects the key only *offline* — powered-off theft, a leaked backup, a disk image. It does **not**
-  stop the worry that motivated this ("a malicious process on the node fakes the identity"): to sign, the
-  daemon holds the decrypted key in memory, and a **same-user** process can read it (`/proc/pid/mem`,
-  ptrace) or read the passphrase you fed it. So a remembered password answers a different, narrower threat
-  than the one asked. The design we converged on:
-  - **Default posture = never plaintext.** The wrapping key comes from the strongest *passwordless*
-    mechanism the platform offers — an OS keystore (macOS Keychain, Windows DPAPI, libsecret,
-    **Android Keystore** for the phone), unlocked by the login session. Encrypted at rest *and* nothing
-    to remember, which is the actual resolution of "I hate passwords."
-  - **A passphrase is the exception, not the mechanism** — reserved for the portable **export/backup**
-    path (part (a)) and for a keystore-less machine where the operator explicitly wants protection.
-  - **The real fix for impersonation is OS isolation, not a secret.** The cheap immediate step is a
-    **dedicated uid** for the daemon (makes mode 600 actually mean something — other users can't read the
-    file or ptrace the process). The strong end state is a **keystore that signs without exposing the
-    key** (TPM / Secure Enclave / Android Keystore / PKCS#11 token): a compromise can request signatures
-    only while it has access and can never exfiltrate the identity. Honest residual: a *live* compromise
-    can still ask it to sign — bounding that is a grants / short-lived-credential question, separate from
-    protecting the long-term key.
-  - **Two conditions keep default-on honest:** (1) it MUST fail *loud* when it cannot decrypt (moved
-    state dir, missing keyring entry) and never silently mint a new identity — this is the same fix as
-    part (a); default-on encryption without it just trades the plaintext footgun for the silent-rotation
-    footgun. (2) Headless nodes cannot default to a typed passphrase (breaks unattended boot), so where
-    there is no keystore, "by default" degrades to a machine-bound wrap **labeled as weak** against a
-    same-user/live process, or plaintext + 600 + dedicated-uid with a warning — never unlabeled
-    encryption theater (a wrap whose key sits readable beside it protects nothing).
-  - **Sequencing (zero-dep constraint):** real keyring integration means shelling out to platform CLIs
-    (`security`, `secret-tool`, DPAPI via PowerShell, Android keystore) rather than an npm dep — per
-    platform. So *default-on* is the end state, after the keyring path exists. Stage 1 (cheap, now):
-    dedicated-uid guidance + the loud no-silent-regeneration refusal. Stage 2: opt-in
-    keyring/passphrase wrap + export. Stage 3: make it the default with the honest headless fallback.
-  Open decisions: whether the X25519 seal key shares the wrap; migration for existing plaintext
-  identities; an agent (ssh-agent-style, once-per-boot) for keystore-less interactive nodes. Prior art
-  for the password UX: `src/gate.js` (`hashPassword`, session model). Relates to the identity-rotation
-  policy noted under the Phase 4 directory-merge item. **Full threat model + per-platform posture
-  (incl. the non-rooted-Android/Termux same-uid case): `docs/identity-security.md`.**
+- **IN PROGRESS** — **Identity persistence + encryption at rest** (Stage 1 tooling shipped in #60–#62;
+  Stage 2 design + unwired prototype in progress; nothing active by default). Live keys live at
+  `<statedir>/identity.json`, **plaintext (mode 600)** by default, and an **unflagged `loadIdentity`
+  still generates on ENOENT**. What #60–#62 already delivered on `main`:
+  - **DONE (#60) — fail-closed persistence + opt-in loud ENOENT refusal:** strict single-SPKI PEM /
+    canonical DER / pair-match validation (`validateCompleteIdentity`), non-ENOENT read and malformed
+    file errors throw rather than overwrite, legacy 2-key identities gain X25519 once under a
+    non-stealing migration lock, and `refuseNewIdentity` (`--refuse-new-identity`) plus `expectId`
+    (`EXPECT_ID`) refuse to mint a replacement identity or accept an unexpected fingerprint. Default
+    unflagged `loadIdentity()` still generates on first-use ENOENT for compatibility — not changed.
+  - **DONE (#61) — portable encrypted backup + verify:** `hail identity backup <output>` and
+    `hail identity verify <archive>` (`peerhailer-identity-backup` v1, scrypt + AES-256-GCM with
+    AAD-bound KDF/cipher params, strict base64/size/work bounds, uniform auth failure, hidden-PTY or
+    bounded stdin passphrase never on argv, bounded non-blocking regular-file reads, `0600` temp +
+    fsync + hard-link no-overwrite publication). Portable across machines by passphrase — not live
+    at-rest encryption. Docs: `docs/identity-backup.md`.
+  - **DONE (#62) — offline restore to staging:** `hail identity restore <archive> <output>` restores
+    a verified #61 archive to a new plaintext staging path only. Strict destination policy (trailing
+    separator rejected before archive verify/open, reserved `identity.json` aliases and live state /
+    default state / identity / sidecar derivation dirs refused via canonical realpath + lexical
+    checks, canonical parent + basename publication) never installs or overwrites a live identity.
+  - **Remaining part (a) gap:** unflagged bare `hail daemon` / `loadIdentity` on a missing state dir
+    still mints a new identity unless operator passes `--refuse-new-identity` or `EXPECT_ID` (historical
+    Puppy rotation `BvXN7…` → `z7R3j…` broke `TLS pin failed` pins). Changing that default or shipping
+    hardened default launch scripts is a separate compatibility decision; encrypted-at-rest paths must
+    never call `loadIdentity` and must never mint on ENOENT or fall back to plaintext.
+  - **Part (b) — Stage 2 opt-in machine-local encryption at rest: IN PROGRESS (design + isolated
+    prototype only).** Envelope format `peerhailer-identity-at-rest` v1 wraps **both** Ed25519 and
+    X25519 keys in one atomic payload under one fresh 32-byte DEK and fresh 12-byte IV per seal
+    (AES-256-GCM, AAD binds format/version/provider id/canonical `keyRef`/cipher/IV — fresh DEK per seal
+    means no DEK reuse and no nonce counters). Provider contract supports `blob` (self-contained
+    wrapped DEK, DPAPI-style, no external entries) and `keystore` (non-secret locator to OS keychain
+    item) archetypes. Explicit offline migration stages and verifies ciphertext, journals `prepared` →
+    `verified` (no private keys in journal), and cuts over via one atomic `renameSync` so `identityPath`
+    never passes through ENOENT; `recover` requires explicit `"abort"` (only if `identityPath` still
+    exact source plaintext) or `"resume"`, refuses missing/conflicting state without writing, and never
+    removes a live `keyRef`. Prototype (`src/identityAtRest.js`, `test/fakeIdentityKeyProvider.mjs`,
+    `test/identityAtRest.test.mjs`) is **not imported by daemon, `identity.js`, CLI, or `index.js`** and
+    uses synthetic identities and fake providers only. Full design, migration state table, per-platform
+    assessments, and open decisions: **`docs/identity-at-rest.md`**.
+  - **Threat-model honesty (unchanged and non-negotiable):** an OS-keyring or passphrase wrap protects
+    offline theft and casual file reads — **not** a live same-user process reading daemon memory,
+    keylogging, or (for a non-interactive DEK-unwrap oracle in the same user context) requesting
+    unprotect itself. Only a **dedicated uid** (process/uid isolation) or a **non-exportable signing
+    keystore** (which stops key exfiltration, though live compromise can still request signatures in its
+    window — bounded by grants/short-lived credentials separately) addresses the stronger threat. Where
+    no real keystore exists, never do unlabeled encryption theater (`machine-id` or a key file beside
+    ciphertext is explicitly rejected): label any weak wrap honestly or use FDE + dedicated uid +
+    `--refuse-new-identity`/`EXPECT_ID`.
+  - **Sequencing follow-ups (separate PRs, each needing review and John's approval):**
+    1. First real backend — recommended **Windows per-user DPAPI** via inbox `powershell.exe` static
+       script with `Add-Type` `crypt32.dll` P/Invoke, DEK only on stdin pipe (never argv/env), timeouts
+       + bounded output, injected command runner for `ubuntu-latest` CI unit tests + real-Windows smoke
+       receipts. (macOS Keychain stdin-fed JXA bridge is close second; see `docs/identity-at-rest.md` §7.)
+    2. Smallest explicit offline migration CLI (`at-rest-migrate` / `at-rest-recover` / `at-rest-status`
+       style commands, daemon stopped, mandatory pre-migration #61 backup verified against source digest
+       and `--expect-id` check) + strict startup dispatch for `AT_REST_FORMAT` envelopes and journal
+       refusal before `loadIdentity`, leaving plaintext/unflagged loading unchanged.
+    3. Stage 3 (encrypted by default, passwordless via login-unlocked OS keystore) stays future, after
+       real backends and migration/recovery paths are reviewed and proven.
+  Open decisions (tracked in `docs/identity-at-rest.md` §9): first OS priority (DPAPI vs macOS Keychain)
+  and whether to add a real-OS CI lane, startup provider-selection UX, strict journal refusal on daemon
+  start vs narrow auto-resume, whether a keystore-less local passphrase wrap is needed at all, legacy
+  2-key migration order, mandatory `--backup` verification, old plaintext media/snapshot remnants,
+  non-stealing daemon cutover lock, Termux bridge target (non-interactive DEK unwrap vs non-exportable
+  signing given shared Termux uid and device-dependent Keystore Ed25519 support), and keeping hardware
+  signing as a separate milestone. Relates to identity-rotation policy under Phase 4 directory merge.
+  Threat model: `docs/identity-security.md`; portable backups: `docs/identity-backup.md`.
 
 ## Minor / taste (batch opportunistically)
 
