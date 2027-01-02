@@ -13,11 +13,13 @@ import {
   readFileSync,
   readlinkSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { test } from "node:test";
@@ -32,7 +34,7 @@ import {
   verifyIdentityBackup,
 } from "../src/identityBackup.js";
 import { defaultIdentityPath, fingerprint, generateIdentity, readCompleteIdentity } from "../src/identity.js";
-import { defaultStatePath } from "../src/state.js";
+import { defaultStatePath, sidecarPath } from "../src/state.js";
 
 const CLI = fileURLToPath(new URL("../bin/hail.js", import.meta.url));
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -1436,4 +1438,365 @@ test("restore refuses the configured state file, sidecars, and locks even when m
   assert.equal(readFileSync(statePath, "utf8"), sentinel);
   assert.deepEqual(readdirSync(liveDir).sort(), ["directory.json", "nested"]);
   assertFixtureUntouched(value);
+});
+
+// Filesystem open/link instrumentation (round-2 review controls).
+// Library calls run synchronously inside try/finally with syncBuiltinESMExports so
+// named ESM `openSync`/`linkSync` bindings in identityBackup.js are genuinely wrapped.
+// CLI children are preloaded with an equivalent CJS spy via NODE_OPTIONS --require.
+// Both record EVERY openSync/linkSync attempt rather than relying on post-cleanup listings.
+
+const requireCjs = createRequire(import.meta.url);
+
+function instrumentLibraryFs() {
+  const fsCjs = requireCjs("node:fs");
+  const originalOpenSync = fsCjs.openSync;
+  const originalLinkSync = fsCjs.linkSync;
+  const calls = [];
+  fsCjs.openSync = function instrumentedOpen(path, flags, ...rest) {
+    calls.push({ op: "open", path: String(path), flags: typeof flags === "number" ? flags : String(flags) });
+    return originalOpenSync.call(this, path, flags, ...rest);
+  };
+  fsCjs.linkSync = function instrumentedLink(from, to) {
+    calls.push({ op: "link", from: String(from), to: String(to) });
+    return originalLinkSync.call(this, from, to);
+  };
+  syncBuiltinESMExports();
+  return {
+    calls,
+    restore() {
+      fsCjs.openSync = originalOpenSync;
+      fsCjs.linkSync = originalLinkSync;
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+const FS_SPY_PRELOAD = `
+const fs = require("node:fs");
+const { syncBuiltinESMExports } = require("node:module");
+const originalOpenSync = fs.openSync;
+const originalLinkSync = fs.linkSync;
+const originalWriteFileSync = fs.writeFileSync;
+const calls = [];
+fs.openSync = function instrumentedOpen(path, flags, ...rest) {
+  calls.push({ op: "open", path: String(path), flags: typeof flags === "number" ? flags : String(flags) });
+  return originalOpenSync.call(this, path, flags, ...rest);
+};
+fs.linkSync = function instrumentedLink(from, to) {
+  calls.push({ op: "link", from: String(from), to: String(to) });
+  return originalLinkSync.call(this, from, to);
+};
+process.on("exit", () => {
+  originalWriteFileSync(process.env.PEERHAILER_TEST_FS_SPY_LOG, JSON.stringify(calls), "utf8");
+});
+syncBuiltinESMExports();
+`;
+
+function makeInstrumentedCliRunner(t) {
+  const spyDir = scratch(t); // isolated from fixture/live/staging dirs so logs never pollute assertions
+  const preloadPath = join(spyDir, "fs-spy.cjs");
+  writeFileSync(preloadPath, FS_SPY_PRELOAD);
+  let sequence = 0;
+  return async function runInstrumentedCli(archivePath, outputPath, statePath, { passphrase = PASS, env = {} } = {}) {
+    const logPath = join(spyDir, `calls-${++sequence}.json`);
+    const prefix = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : "";
+    const result = await command(["identity", "restore", archivePath, outputPath, "--state", statePath], {
+      input: `${passphrase}\n`,
+      env: {
+        ...env,
+        NODE_OPTIONS: `${prefix}--require "${preloadPath}"`,
+        PEERHAILER_TEST_FS_SPY_LOG: logPath,
+      },
+    });
+    assert.equal(existsSync(logPath), true, "CLI fs-spy preload did not flush its call log");
+    return { result, calls: JSON.parse(readFileSync(logPath, "utf8")) };
+  };
+}
+
+function expectLibraryRefusalNoOpen({ archivePath, outputPath, statePath, passphrase = PASS }, identity, pattern) {
+  const spy = instrumentLibraryFs();
+  let error;
+  try {
+    restoreIdentity({ archivePath, outputPath, passphrase, statePath });
+  } catch (cause) {
+    error = cause;
+  } finally {
+    spy.restore();
+  }
+  assert.ok(error instanceof Error, `expected library refusal matching ${pattern}`);
+  assert.match(error.message, pattern);
+  assert.equal(error.message.includes(passphrase), false, "passphrase leaked in refusal message");
+  assert.equal(error.message.includes(identity.privateKey), false, "private key leaked in refusal message");
+  assert.equal(error.message.includes(identity.sealPrivateKey), false, "seal private key leaked in refusal message");
+  assert.deepEqual(
+    spy.calls,
+    [],
+    "library policy refusal must make zero openSync and zero linkSync calls (no archive read, no temp open, no link)",
+  );
+}
+
+async function expectCliRefusalNoOpen(runCli, archivePath, outputPath, statePath, identity, pattern, options = {}) {
+  const { result, calls } = await runCli(archivePath, outputPath, statePath, options);
+  assert.notEqual(result.code, 0, result.out);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, pattern);
+  assertNoSecrets(result, identity);
+  assert.deepEqual(
+    calls,
+    [],
+    "CLI policy refusal must make zero openSync and zero linkSync calls (no archive read, no temp open, no link)",
+  );
+}
+
+function assertNoWriteInDir(directory, expectedEntries) {
+  assert.deepEqual(readdirSync(directory).sort(), [...expectedEntries].sort(), `entries changed in ${directory}`);
+}
+
+test("restore refuses trailing separators before any open and publishes via validated canonical parent + basename", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const runCli = makeInstrumentedCliRunner(t);
+
+  const liveDir = join(value.dir, "round3-live");
+  mkdirSync(liveDir);
+  const liveSentinel = join(liveDir, "directory.json");
+  writeFileSync(liveSentinel, '{"live":true}\n', { mode: 0o600 });
+  const ordinaryStaging = join(value.dir, "round3-nonlive-staging");
+  mkdirSync(ordinaryStaging);
+
+  // Trailing-separator destinations in BOTH a live directory and a non-live staging
+  // directory. The non-live case isolates the separator rule from live-dir containment.
+  const targets = [
+    [`${liveDir}/`, liveSentinel],
+    [`${liveDir}${sep}`, liveSentinel],
+    [`${liveDir}\\`, liveSentinel],
+    [`${ordinaryStaging}/`, ordinaryStaging],
+    [`${ordinaryStaging}\\`, ordinaryStaging],
+  ];
+  const separatorPattern = /path ending with a separator/;
+
+  for (const [destination] of targets) {
+    expectLibraryRefusalNoOpen(
+      { archivePath: value.outputPath, outputPath: destination, statePath: liveSentinel },
+      value.identity,
+      separatorPattern,
+    );
+    await expectCliRefusalNoOpen(
+      runCli, value.outputPath, destination, liveSentinel, value.identity, separatorPattern,
+    );
+  }
+
+  // Wrong passphrase proves refusal is before archive verification/decryption too:
+  // if verification ran, authentication would fail or archive would be opened first.
+  expectLibraryRefusalNoOpen(
+    { archivePath: value.outputPath, outputPath: `${liveDir}/`, statePath: liveSentinel, passphrase: WRONG_PASS },
+    value.identity,
+    separatorPattern,
+  );
+  await expectCliRefusalNoOpen(
+    runCli, value.outputPath, `${liveDir}/`, liveSentinel, value.identity, separatorPattern,
+    { passphrase: WRONG_PASS },
+  );
+
+  assertNoWriteInDir(liveDir, ["directory.json"]);
+  assert.equal(readFileSync(liveSentinel, "utf8"), '{"live":true}\n');
+  assertNoWriteInDir(ordinaryStaging, []);
+  assertFixtureUntouched(value);
+
+  // Positive calibration with BOTH spies active: proves (a) spies actually detect
+  // opens/links (so the [] assertions above are non-vacuous), and (b) publication
+  // uses exactly join(canonicalParent, basename) for temp, link and return value,
+  // not the raw symlinked caller spelling.
+  const realStaging = join(value.dir, "round3-real-staging");
+  mkdirSync(realStaging);
+  const stagingLink = join(value.dir, "round3-staging-link");
+  symlinkSync(realStaging, stagingLink);
+  const canonicalParent = realpathSync.native(realStaging);
+
+  const libSpy = instrumentLibraryFs();
+  let libraryResult;
+  try {
+    libraryResult = restoreIdentity({
+      archivePath: value.outputPath,
+      outputPath: join(stagingLink, "library-canonical.json"),
+      passphrase: PASS,
+      statePath: liveSentinel,
+    });
+  } finally {
+    libSpy.restore();
+  }
+  const libCanonicalDest = join(canonicalParent, "library-canonical.json");
+  assert.equal(libraryResult.outputPath, libCanonicalDest);
+  assertLibraryPublicationCalls(libSpy.calls, value.outputPath, libCanonicalDest);
+
+  const cliDest = join(stagingLink, "cli-canonical.json");
+  const cliDestCanonical = join(canonicalParent, "cli-canonical.json");
+  const { result: cliOk, calls: cliCalls } = await runCli(value.outputPath, cliDest, liveSentinel);
+  assert.equal(cliOk.code, 0, cliOk.out);
+  assert.equal(cliOk.stdout.includes(cliDestCanonical), true, "CLI did not report canonical published path");
+  assertLibraryPublicationCalls(cliCalls, value.outputPath, cliDestCanonical);
+
+  assert.deepEqual(readCompleteIdentity(libCanonicalDest), value.identity);
+  assert.deepEqual(readCompleteIdentity(cliDestCanonical), value.identity);
+  assertNoWriteInDir(realStaging, ["cli-canonical.json", "library-canonical.json"]);
+  assertFixtureUntouched(value);
+});
+
+function assertLibraryPublicationCalls(calls, archivePath, canonicalDest) {
+  const tempPathPrefix = `${canonicalDest}.tmp-`;
+  const tempOpens = calls.filter((call) => call.op === "open" && call.flags === "wx");
+  assert.equal(tempOpens.length, 1, "expected exactly one 'wx' temporary open when publication succeeds");
+  assert.equal(tempOpens[0].path.startsWith(tempPathPrefix), true, "temporary file was not created from validated canonical destination");
+  assert.equal(dirname(tempOpens[0].path), dirname(canonicalDest));
+  const archiveOpens = calls.filter((call) => call.op === "open" && call.path === archivePath);
+  assert.equal(archiveOpens.length, 1, "expected spy to record the archive open");
+  const links = calls.filter((call) => call.op === "link");
+  assert.deepEqual(links, [{ op: "link", from: tempOpens[0].path, to: canonicalDest }]);
+}
+
+test("restore reserves runtime identity and sidecar derivation directories for symlink/.. --state", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const runCli = makeInstrumentedCliRunner(t);
+  const policyPattern = /configured live state directory/;
+
+  await t.test("Dot's orientation: raw kernel parent is live, lexical derivation parent is work", async (t) => {
+    const workDir = join(value.dir, "work");
+    const liveDir = join(value.dir, "live");
+    mkdirSync(workDir);
+    mkdirSync(join(liveDir, "sub"), { recursive: true });
+    symlinkSync(join(liveDir, "sub"), join(workDir, "sneaky"));
+
+    const selectedState = `${workDir}${sep}sneaky${sep}..${sep}directory.json`;
+
+    // Prove the fixture genuinely separates kernel raw parent from lexical helper parent.
+    const sidecarKeys = sidecarPath("route-keys.json", selectedState);
+    const sidecarReplay = sidecarPath("route-replay.json", selectedState);
+    const sidecarObs = sidecarPath("route-observations.json", selectedState);
+    const derivedIdentity = defaultIdentityPath(selectedState);
+    assert.equal(dirname(sidecarKeys), workDir, "sidecarPath did not normalize into work/");
+    assert.equal(derivedIdentity, join(workDir, "identity.json"));
+    assert.equal(realpathSync.native(dirname(selectedState)), realpathSync.native(liveDir), "raw native parent is not live/");
+
+    const targets = [
+      sidecarKeys, // Dot's exact missing route-keys sidecar: work/route-keys.json
+      sidecarReplay,
+      sidecarObs,
+      derivedIdentity,
+      join(workDir, "other-derived-dir-file.json"), // proves work/ subtree itself is reserved
+      selectedState, // raw kernel state file (lands in live/directory.json)
+      `${selectedState}.lock`, // raw state lock path (lands in live/)
+      join(liveDir, "raw-parent-other-file.json"), // proves raw live/ subtree remains reserved
+    ];
+
+    for (const target of targets) {
+      assert.equal(existsSync(target), false, `precondition failed: ${target} already exists`);
+      const pattern = target === derivedIdentity ? /reserved runtime identity filename/ : policyPattern;
+      expectLibraryRefusalNoOpen(
+        { archivePath: value.outputPath, outputPath: target, statePath: selectedState },
+        value.identity,
+        pattern,
+      );
+      await expectCliRefusalNoOpen(
+        runCli, value.outputPath, target, selectedState, value.identity, pattern,
+      );
+      assert.equal(existsSync(target), false, `refusal still created ${target}`);
+    }
+
+    // No state/sidecar/temp files created anywhere in either work/ or live/ trees.
+    assertNoWriteInDir(workDir, ["sneaky"]);
+    assertNoWriteInDir(liveDir, ["sub"]);
+    assertNoWriteInDir(join(liveDir, "sub"), []);
+    assertFixtureUntouched(value);
+  });
+
+  await t.test("mirror orientation: raw parent is non-live outside, derived parent is protected live dir", async (t) => {
+    const liveOnlyDerived = join(value.dir, "derived-only-live");
+    const outside = join(value.dir, "outside-raw-parent");
+    mkdirSync(liveOnlyDerived, { recursive: true });
+    mkdirSync(join(outside, "sub"), { recursive: true });
+    // live/sneaky -> outside/sub, with state = live/sneaky/../directory.json:
+    //   raw kernel parent = outside (NOT protected on its own),
+    //   lexical defaultIdentityPath/sidecarPath parent = liveOnlyDerived (NOT raw parent).
+    symlinkSync(join(outside, "sub"), join(liveOnlyDerived, "sneaky"));
+    const selectedState = `${liveOnlyDerived}${sep}sneaky${sep}..${sep}directory.json`;
+    assert.equal(realpathSync.native(dirname(selectedState)), realpathSync.native(outside));
+    assert.notEqual(realpathSync.native(dirname(selectedState)), realpathSync.native(liveOnlyDerived));
+    assert.equal(dirname(sidecarPath("route-keys.json", selectedState)), liveOnlyDerived);
+
+    const targets = [
+      sidecarPath("route-keys.json", selectedState),
+      sidecarPath("route-replay.json", selectedState),
+      defaultIdentityPath(selectedState),
+      join(liveOnlyDerived, "derived-only-copy.json"),
+      join(outside, "raw-outside-copy.json"), // raw parent outside is ALSO protected here as selected state parent
+    ];
+    for (const target of targets) {
+      assert.equal(existsSync(target), false);
+      const pattern = target === defaultIdentityPath(selectedState) ? /reserved runtime identity filename/ : policyPattern;
+      expectLibraryRefusalNoOpen(
+        { archivePath: value.outputPath, outputPath: target, statePath: selectedState },
+        value.identity,
+        pattern,
+      );
+      await expectCliRefusalNoOpen(
+        runCli, value.outputPath, target, selectedState, value.identity, pattern,
+      );
+      assert.equal(existsSync(target), false);
+    }
+    assertNoWriteInDir(liveOnlyDerived, ["sneaky"]);
+    assertNoWriteInDir(outside, ["sub"]);
+    assertNoWriteInDir(join(outside, "sub"), []);
+    assertFixtureUntouched(value);
+  });
+
+  await t.test("platform-default state path derivation directories are also reserved", async () => {
+    const platBase = join(value.dir, "platform-derivation-base");
+    const platDir = join(platBase, "peerhailer");
+    mkdirSync(platDir, { recursive: true });
+    const platformState = defaultStatePath({ PEERHAILER_HOME: platBase });
+    assert.equal(platformState, join(platDir, "directory.json"));
+    const env = { PEERHAILER_HOME: platBase };
+    const alternateState = join(value.dir, "alt-state", "directory.json");
+    mkdirSync(dirname(alternateState), { recursive: true });
+
+    const targets = [
+      sidecarPath("route-keys.json", platformState),
+      sidecarPath("route-replay.json", platformState),
+      defaultIdentityPath(platformState),
+    ];
+    for (const target of targets) {
+      assert.equal(existsSync(target), false);
+      const libraryPattern = target === defaultIdentityPath(platformState)
+        ? /reserved runtime identity filename/
+        : /live state directory/;
+      const cliPattern = target === defaultIdentityPath(platformState)
+        ? /reserved runtime identity filename/
+        : /platform-default live state directory/;
+
+      // Library with statePath omitted uses process.env: isolate PEERHAILER_HOME synchronously
+      // (restoreIdentity is fully synchronous, so no other test can interleave).
+      const previousHome = process.env.PEERHAILER_HOME;
+      process.env.PEERHAILER_HOME = platBase;
+      try {
+        expectLibraryRefusalNoOpen(
+          { archivePath: value.outputPath, outputPath: target, passphrase: PASS },
+          value.identity,
+          libraryPattern,
+        );
+      } finally {
+        if (previousHome === undefined) delete process.env.PEERHAILER_HOME;
+        else process.env.PEERHAILER_HOME = previousHome;
+      }
+
+      // CLI with an alternate selected --state so ONLY the platform-default guard can fire.
+      await expectCliRefusalNoOpen(
+        runCli, value.outputPath, target, alternateState, value.identity, cliPattern, { env },
+      );
+      assert.equal(existsSync(target), false);
+    }
+    assertNoWriteInDir(platDir, []);
+    assertNoWriteInDir(dirname(alternateState), []);
+  });
 });
