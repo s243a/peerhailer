@@ -210,7 +210,6 @@ node bin/hail.js daemon --port 7645 --hail-on wlan0,tailscale0 --ui
 
 ```
 [ui] http://127.0.0.1:7645
-[daemon] hails on http://127.0.0.1:7645
 [daemon] hails on http://192.168.1.68:7645
 [daemon] hails on http://100.106.139.76:7645
 ```
