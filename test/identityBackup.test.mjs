@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -32,6 +32,7 @@ import {
   verifyIdentityBackup,
 } from "../src/identityBackup.js";
 import { defaultIdentityPath, fingerprint, generateIdentity, readCompleteIdentity } from "../src/identity.js";
+import { defaultStatePath } from "../src/state.js";
 
 const CLI = fileURLToPath(new URL("../bin/hail.js", import.meta.url));
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -694,10 +695,11 @@ test("authenticated archives containing invalid identity payloads still fail str
 });
 
 
-function runRestore(archivePath, outputPath, statePath, passphrase = PASS, timeoutMs = 15_000) {
+function runRestore(archivePath, outputPath, statePath, passphrase = PASS, timeoutMs = 15_000, env = {}) {
   return command(["identity", "restore", archivePath, outputPath, "--state", statePath], {
     input: `${passphrase}\n`,
     timeoutMs,
+    env,
   });
 }
 
@@ -957,23 +959,36 @@ test("restore refuses existing regular files, symlinks, directories, and FIFO de
   }
 });
 
-test("restore refuses the default live identity path and never creates a missing state directory", async (t) => {
+test("restore refuses live identity names and never creates a missing state directory", async (t) => {
   const value = fixture(t);
   createArchive(value);
   const currentLive = await runRestore(value.outputPath, value.identityPath, value.statePath);
   assert.notEqual(currentLive.code, 0, currentLive.out);
-  assert.match(currentLive.stderr, /default live identity path/);
+  assert.match(currentLive.stderr, /reserved runtime identity filename/);
   assert.equal(currentLive.stdout, "");
   assertNoSecrets(currentLive, value.identity);
+  assertFixtureUntouched(value);
+
+  const liveNonReserved = join(dirname(value.statePath), "non-identity-live-file.json");
+  const liveDirRefusal = await runRestore(value.outputPath, liveNonReserved, value.statePath);
+  assert.notEqual(liveDirRefusal.code, 0, liveDirRefusal.out);
+  assert.match(liveDirRefusal.stderr, /configured live state directory/);
+  assert.equal(existsSync(liveNonReserved), false);
   assertFixtureUntouched(value);
 
   const missingState = join(value.dir, "never-created", "nested", "directory.json");
   const liveDefault = defaultIdentityPath(missingState);
   const refused = await runRestore(value.outputPath, liveDefault, missingState);
   assert.notEqual(refused.code, 0, refused.out);
-  assert.match(refused.stderr, /default live identity path/);
+  assert.match(refused.stderr, /reserved runtime identity filename/);
   assert.equal(existsSync(liveDefault), false);
   assert.equal(existsSync(dirname(missingState)), false, "restore created the live state directory");
+
+  const missingParentStaging = join(dirname(missingState), "staging-name.json");
+  const missingParentRefusal = await runRestore(value.outputPath, missingParentStaging, missingState);
+  assert.notEqual(missingParentRefusal.code, 0, missingParentRefusal.out);
+  assert.match(missingParentRefusal.stderr, /parent directory must already exist and be a directory/);
+  assert.equal(existsSync(dirname(missingState)), false, "missing-parent refusal created the parent");
 
   const offlineDestination = join(value.dir, "offline-despite-missing-state.json");
   const succeeded = await runRestore(value.outputPath, offlineDestination, missingState);
@@ -1008,9 +1023,10 @@ test("publication open and link failures leave no partial output or owned tempor
   createArchive(value);
 
   const missingParent = join(value.dir, "missing-output-parent");
-  const unavailable = join(missingParent, "identity.json");
+  const unavailable = join(missingParent, "staging-open-failure.json");
   const openFailure = await runRestore(value.outputPath, unavailable, value.statePath);
   assert.notEqual(openFailure.code, 0, openFailure.out);
+  assert.match(openFailure.stderr, /parent directory must already exist and be a directory/);
   assert.equal(openFailure.stdout, "");
   assertNoSecrets(openFailure, value.identity);
   assert.equal(existsSync(missingParent), false, "restore created a missing output parent");
@@ -1060,5 +1076,364 @@ test("restore keeps the shared archive resource bound before decryption", async 
   assertNoSecrets(result, value.identity);
   assert.equal(existsSync(destination), false);
   assertNoTemporaryOutput(value.dir);
+  assertFixtureUntouched(value);
+});
+
+test("restore reserves the identity.json basename and Windows aliases at CLI and library boundaries", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const stagingDir = join(value.dir, "ordinary-staging");
+  mkdirSync(stagingDir);
+
+  const cases = [
+    ["identity.json", /reserved runtime identity filename/],
+    ["IDENTITY.JSON", /reserved runtime identity filename/],
+    ["Identity.Json", /reserved runtime identity filename/],
+    ["identity.json.", /dot or space/],
+    ["identity.json ", /dot or space/],
+    ["identity.json::$DATA", /alternate data streams/],
+    ["identity.json:private", /alternate data streams/],
+    ["IDENTI~1.JSO", /reserved runtime identity filename/],
+    ["IDENTI~1.JSON", /reserved runtime identity filename/],
+    ["identi~a.jso", /reserved runtime identity filename/],
+    ["CON.json", /device name/],
+    ["nul", /device name/],
+    ["lpt1.txt", /device name/],
+    ["trailing-space-copy.json ", /dot or space/],
+    ["back\\slash.json", /ambiguous separator/],
+  ];
+
+  for (const [name, pattern] of cases) {
+    const destination = join(stagingDir, name);
+    const cliResult = await runRestore(value.outputPath, destination, value.statePath);
+    assert.notEqual(cliResult.code, 0, `${name}: ${cliResult.out}`);
+    assert.equal(cliResult.stdout, "");
+    assert.match(cliResult.stderr, pattern, name);
+    assertNoSecrets(cliResult, value.identity);
+
+    // Library boundary: enforced directly by restoreIdentity without CLI checks.
+    assert.throws(
+      () => restoreIdentity({ archivePath: value.outputPath, outputPath: destination, passphrase: PASS }),
+      pattern,
+      `library: ${name}`,
+    );
+    assert.throws(
+      () => restoreIdentity({
+        archivePath: value.outputPath,
+        outputPath: destination,
+        passphrase: PASS,
+        statePath: value.statePath,
+      }),
+      pattern,
+      `library with statePath: ${name}`,
+    );
+    assert.deepEqual(readdirSync(stagingDir), [], `refusal for ${name} left a file or temporary output`);
+    assertFixtureUntouched(value);
+  }
+
+  // The same ordinary staging directory still accepts an explicit staging filename
+  // at the library boundary with statePath omitted (default state elsewhere).
+  const libraryStaging = join(stagingDir, "library-recovered.json");
+  const result = restoreIdentity({ archivePath: value.outputPath, outputPath: libraryStaging, passphrase: PASS });
+  assert.equal(result.fingerprint, fingerprint(value.identity.publicKey));
+  assert.deepEqual(readCompleteIdentity(libraryStaging), value.identity);
+  if (process.platform !== "win32") assert.equal(statSync(libraryStaging).mode & 0o777, 0o600);
+  assertNoTemporaryOutput(stagingDir);
+  assertFixtureUntouched(value);
+});
+
+test("restore refuses symlinked parent aliases into configured live state (review probe 1)", async (t) => {
+  await t.test("symlink alias with missing live identity.json, configured state present", async (t) => {
+    const value = fixture(t);
+    createArchive(value);
+    const liveDir = join(value.dir, "live");
+    mkdirSync(liveDir);
+    const configuredState = join(liveDir, "directory.json");
+    writeFileSync(configuredState, '{"admitted":{}}\n', { mode: 0o600 });
+    const alias = join(value.dir, "alias");
+    symlinkSync(liveDir, alias);
+
+    // Exact probe shape: output basename identity.json through alias -> live.
+    const probe = await runRestore(value.outputPath, join(alias, "identity.json"), configuredState);
+    assert.notEqual(probe.code, 0, probe.out);
+    assert.equal(probe.stdout, "");
+    assert.match(probe.stderr, /reserved runtime identity filename/);
+    assertNoSecrets(probe, value.identity);
+
+    // Non-reserved basename through the same symlink must still fail on the
+    // canonical live state directory check, proving both layers independently.
+    const viaNonReserved = await runRestore(value.outputPath, join(alias, "fresh-copy.json"), configuredState);
+    assert.notEqual(viaNonReserved.code, 0, viaNonReserved.out);
+    assert.match(viaNonReserved.stderr, /configured live state directory/);
+    assertNoSecrets(viaNonReserved, value.identity);
+
+    // Policy refusal runs before prompting: empty piped stdin still gets the policy error.
+    const noStdin = await command(
+      ["identity", "restore", value.outputPath, join(alias, "another-copy.json"), "--state", configuredState],
+      { input: "" },
+    );
+    assert.notEqual(noStdin.code, 0, noStdin.out);
+    assert.match(noStdin.stderr, /configured live state directory/);
+    assertNoSecrets(noStdin, value.identity);
+
+    assert.equal(existsSync(join(liveDir, "identity.json")), false, "probe created the missing live identity");
+    assert.deepEqual(readdirSync(liveDir), ["directory.json"], "live directory gained entries");
+    assertFixtureUntouched(value);
+  });
+
+  await t.test("both live state file and identity missing inside real and aliased live directory", async (t) => {
+    const value = fixture(t);
+    createArchive(value);
+    const liveDir = join(value.dir, "empty-live");
+    mkdirSync(liveDir);
+    const configuredState = join(liveDir, "directory.json");
+    const alias = join(value.dir, "alias-to-empty-live");
+    symlinkSync(liveDir, alias);
+
+    const targets = [
+      join(alias, "identity.json"),
+      join(alias, "staging-sounding.json"),
+      join(liveDir, "direct-copy.json"),
+      join(liveDir, "nested", "child.json"),
+    ];
+    mkdirSync(join(liveDir, "nested"));
+    for (const target of targets) {
+      const result = await runRestore(value.outputPath, target, configuredState);
+      assert.notEqual(result.code, 0, `${target}: ${result.out}`);
+      assertNoSecrets(result, value.identity);
+      assert.match(result.stderr, /live state directory|reserved runtime identity filename|parent directory must already exist/);
+    }
+
+    // Symlinked --state spelling also resolves to the real live directory.
+    const viaAliasedState = await runRestore(value.outputPath, join(liveDir, "via-aliased-state.json"), join(alias, "directory.json"));
+    assert.notEqual(viaAliasedState.code, 0, viaAliasedState.out);
+    assert.match(viaAliasedState.stderr, /configured live state directory/);
+    assertNoSecrets(viaAliasedState, value.identity);
+
+    // symlink/.. kernel order: lexical resolve() would collapse sneaky/.. to the
+    // scratch parent, but the kernel lands inside empty-live/.
+    const subDir = join(liveDir, "nested");
+    const sneaky = join(value.dir, "sneaky-to-live-subdir");
+    symlinkSync(subDir, sneaky);
+    const kernelTraversal = await runRestore(value.outputPath, `${sneaky}${sep}..${sep}kernel-landed.json`, configuredState);
+    assert.notEqual(kernelTraversal.code, 0, kernelTraversal.out);
+    assert.match(kernelTraversal.stderr, /configured live state directory/);
+    assertNoSecrets(kernelTraversal, value.identity);
+
+    // Same trap in --state itself: kernel state directory is liveDir, not value.dir.
+    const sneakyState = `${sneaky}${sep}..${sep}directory.json`;
+    const directIntoKernelLive = await runRestore(value.outputPath, join(liveDir, "via-sneaky-state.json"), sneakyState);
+    assert.notEqual(directIntoKernelLive.code, 0, directIntoKernelLive.out);
+    assert.match(directIntoKernelLive.stderr, /configured live state directory/);
+    assertNoSecrets(directIntoKernelLive, value.identity);
+
+    assert.deepEqual(readdirSync(liveDir).sort(), ["nested"]);
+    assert.deepEqual(readdirSync(join(liveDir, "nested")), []);
+    assertFixtureUntouched(value);
+  });
+
+  await t.test("symlink alias to an ordinary non-live staging directory succeeds", async (t) => {
+    const value = fixture(t);
+    createArchive(value);
+    const realStaging = join(value.dir, "real-staging");
+    mkdirSync(realStaging);
+    const stagingAlias = join(value.dir, "staging-alias");
+    symlinkSync(realStaging, stagingAlias);
+    const destination = join(stagingAlias, "restored-via-staging-alias.json");
+
+    const result = await runRestore(value.outputPath, destination, value.statePath);
+    assert.equal(result.code, 0, result.out);
+    assertNoSecrets(result, value.identity);
+    assert.deepEqual(readCompleteIdentity(join(realStaging, "restored-via-staging-alias.json")), value.identity);
+    assert.deepEqual(readdirSync(realStaging), ["restored-via-staging-alias.json"]);
+    assertFixtureUntouched(value);
+  });
+});
+
+test("restore protects the platform-default live state directory under an alternate --state (review probe 2)", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const platformHome = join(value.dir, "disposable-platform-home");
+  const platformDir = join(platformHome, "peerhailer");
+  const platformState = join(platformDir, "directory.json");
+  const platformIdentity = defaultIdentityPath(platformState);
+  const env = { PEERHAILER_HOME: platformHome };
+
+  const alternateDir = join(value.dir, "alternate-state");
+  mkdirSync(alternateDir);
+  const alternateState = join(alternateDir, "directory.json");
+
+  await t.test("missing platform-default identity with existing platform-default directory", async (t) => {
+    mkdirSync(platformDir, { recursive: true });
+    const identityRefusal = await runRestore(value.outputPath, platformIdentity, alternateState, PASS, 15_000, env);
+    assert.notEqual(identityRefusal.code, 0, identityRefusal.out);
+    assert.equal(identityRefusal.stdout, "");
+    assert.match(identityRefusal.stderr, /reserved runtime identity filename/);
+    assertNoSecrets(identityRefusal, value.identity);
+
+    // Non-reserved filename isolates the platform-default directory check.
+    const otherRefusal = await runRestore(
+      value.outputPath,
+      join(platformDir, "non-identity-name.json"),
+      alternateState,
+      PASS,
+      15_000,
+      env,
+    );
+    assert.notEqual(otherRefusal.code, 0, otherRefusal.out);
+    assert.match(otherRefusal.stderr, /platform-default live state directory/);
+    assertNoSecrets(otherRefusal, value.identity);
+
+    const platformAlias = join(value.dir, "platform-alias");
+    symlinkSync(platformDir, platformAlias);
+    const aliasRefusal = await runRestore(
+      value.outputPath,
+      join(platformAlias, "via-alias.json"),
+      alternateState,
+      PASS,
+      15_000,
+      env,
+    );
+    assert.notEqual(aliasRefusal.code, 0, aliasRefusal.out);
+    assert.match(aliasRefusal.stderr, /platform-default live state directory/);
+    assertNoSecrets(aliasRefusal, value.identity);
+
+    assert.deepEqual(readdirSync(platformDir), [], "platform-default state directory was populated");
+    assert.deepEqual(readdirSync(alternateDir), [], "alternate --state directory was populated");
+  });
+
+  await t.test("platform-default state file and sidecars are refused as missing destinations", async (t) => {
+    for (const name of [
+      "directory.json",
+      "directory.json.lock",
+      "route-replay.json",
+      "route-keys.json",
+      "route-observations.json",
+      "identity.json.migration.lock",
+    ]) {
+      const target = join(platformDir, name);
+      const result = await runRestore(value.outputPath, target, alternateState, PASS, 15_000, env);
+      assert.notEqual(result.code, 0, `${name}: ${result.out}`);
+      assert.match(result.stderr, /platform-default live state directory/);
+      assertNoSecrets(result, value.identity);
+      assert.equal(existsSync(target), false);
+    }
+    assert.deepEqual(readdirSync(platformDir), []);
+    assert.deepEqual(readdirSync(alternateDir), []);
+  });
+
+  await t.test("library restoreIdentity also refuses platform-default state under alternate statePath", () => {
+    const previousHome = process.env.PEERHAILER_HOME;
+    process.env.PEERHAILER_HOME = platformHome;
+    try {
+      assert.throws(
+        () => restoreIdentity({
+          archivePath: value.outputPath,
+          outputPath: join(platformDir, "library-non-reserved.json"),
+          passphrase: PASS,
+          statePath: alternateState,
+        }),
+        /platform-default live state directory/,
+      );
+      assert.throws(
+        () => restoreIdentity({
+          archivePath: value.outputPath,
+          outputPath: platformIdentity,
+          passphrase: PASS,
+          statePath: alternateState,
+        }),
+        /reserved runtime identity filename/,
+      );
+      assert.throws(
+        () => restoreIdentity({
+          archivePath: value.outputPath,
+          outputPath: join(platformDir, "default-state-call.json"),
+          passphrase: PASS,
+        }),
+        /live state directory/,
+      );
+    } finally {
+      if (previousHome === undefined) delete process.env.PEERHAILER_HOME;
+      else process.env.PEERHAILER_HOME = previousHome;
+    }
+    assert.deepEqual(readdirSync(platformDir), []);
+  });
+
+  await t.test("missing platform-default state directory is never created", async () => {
+    const absentHome = join(value.dir, "absent-platform-home");
+    const absentEnv = { PEERHAILER_HOME: absentHome };
+    const absentPlatformDir = dirname(defaultStatePath(absentEnv));
+    const absentIdentity = defaultIdentityPath(defaultStatePath(absentEnv));
+    for (const [target, pattern] of [
+      [absentIdentity, /reserved runtime identity filename/],
+      [join(absentPlatformDir, "staging-name.json"), /parent directory must already exist/],
+    ]) {
+      const result = await runRestore(value.outputPath, target, alternateState, PASS, 15_000, absentEnv);
+      assert.notEqual(result.code, 0, result.out);
+      assert.match(result.stderr, pattern);
+      assertNoSecrets(result, value.identity);
+    }
+    assert.equal(existsSync(absentHome), false, "restore created the platform-default home directory");
+  });
+
+  await t.test("explicit offline staging path succeeds with alternate --state and isolated home", async (t) => {
+    const staging = join(value.dir, "clean-staging");
+    mkdirSync(staging);
+    const destination = join(staging, "recovered-offline.json");
+    const result = await runRestore(value.outputPath, destination, alternateState, PASS, 15_000, env);
+    assert.equal(result.code, 0, result.out);
+    assertNoSecrets(result, value.identity);
+    assert.deepEqual(readCompleteIdentity(destination), value.identity);
+    assert.deepEqual(readdirSync(alternateDir), []);
+    assertNoTemporaryOutput(staging);
+    assertFixtureUntouched(value);
+  });
+});
+
+test("restore refuses the configured state file, sidecars, and locks even when missing (review probe 3)", async (t) => {
+  const value = fixture(t);
+  createArchive(value);
+  const liveDir = join(value.dir, "probe-three-live");
+  mkdirSync(liveDir);
+  const statePath = join(liveDir, "directory.json");
+
+  const targets = [
+    ["state file itself", statePath, /configured live state directory/],
+    ["state writer lock", `${statePath}.lock`, /configured live state directory/],
+    ["route replay sidecar", join(liveDir, "route-replay.json"), /configured live state directory/],
+    ["route keys sidecar", join(liveDir, "route-keys.json"), /configured live state directory/],
+    ["route observations sidecar", join(liveDir, "route-observations.json"), /configured live state directory/],
+    ["identity migration lock", join(liveDir, "identity.json.migration.lock"), /configured live state directory/],
+    ["live identity file", defaultIdentityPath(statePath), /reserved runtime identity filename/],
+    ["lexical dot-dot traversal into live dir", `${liveDir}${sep}nested${sep}..${sep}traversal.json`, /configured live state directory/],
+  ];
+  mkdirSync(join(liveDir, "nested"));
+
+  for (const [label, target, pattern] of targets) {
+    const result = await runRestore(value.outputPath, target, statePath);
+    assert.notEqual(result.code, 0, `${label}: ${result.out}`);
+    assert.equal(result.stdout, "", label);
+    assert.match(result.stderr, pattern, label);
+    assertNoSecrets(result, value.identity);
+
+    assert.throws(
+      () => restoreIdentity({ archivePath: value.outputPath, outputPath: target, passphrase: PASS, statePath }),
+      pattern,
+      `library ${label}`,
+    );
+    assert.deepEqual(readdirSync(liveDir).sort(), ["nested"], `${label} created an entry in live state`);
+    assert.deepEqual(readdirSync(join(liveDir, "nested")), []);
+    assertFixtureUntouched(value);
+  }
+
+  // An existing state sentinel is likewise untouched, refused by policy before open.
+  const sentinel = '{"gate":{"locked":true}}\n';
+  writeFileSync(statePath, sentinel, { mode: 0o600 });
+  const existingRefusal = await runRestore(value.outputPath, statePath, statePath);
+  assert.notEqual(existingRefusal.code, 0, existingRefusal.out);
+  assert.match(existingRefusal.stderr, /configured live state directory/);
+  assertNoSecrets(existingRefusal, value.identity);
+  assert.equal(readFileSync(statePath, "utf8"), sentinel);
+  assert.deepEqual(readdirSync(liveDir).sort(), ["directory.json", "nested"]);
   assertFixtureUntouched(value);
 });
