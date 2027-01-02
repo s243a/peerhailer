@@ -81,19 +81,24 @@ node bin/hail.js identity restore ./node.backup.json ./recovered-identity.json
 ```
 
 Restore takes one passphrase line from piped stdin or hidden interactive input.
-It writes only to an explicit staging filename in an existing trusted parent
-directory: `identity.json` (including case, short-name, trailing-dot/space, and
-alternate-stream aliases) is reserved everywhere, and both the configured
-`--state` directory and the platform-default state directory (plus their entire
-subtrees, including state files, `identity.json`, locks, and routing sidecars) are
-refused even when those files are missing or reached through symlink parents,
-`symlink/..` paths, or an alternate `--state`. Refusal uses atomic hard-link
-no-overwrite (`EEXIST` for regular files, symlinks, directories, and special
-files) and never creates parent directories. Abrupt termination (`SIGKILL`,
-crash, power loss) can leave a `0600` plaintext `<output>.tmp-<pid>-<uuid>` file
-that needs manual cleanup. On Windows, restrict the parent directory's ACL; Unix
-`0600` is not equivalent to a private ACL. The format, resource bounds, platform
-limitations, and the unrecoverable consequence of losing the passphrase are in
+It writes only to an explicit staging filename (never ending in `/` or `\`, and
+never `identity.json` or its case, short-name, trailing-dot/space, and
+alternate-stream aliases) in an existing trusted parent directory. Both the
+raw parent of configured `--state` and platform-default state paths and the
+directories derived by runtime `defaultIdentityPath`/`sidecarPath` helpers
+(plus their entire subtrees of state files, locks, and sidecars) are refused
+even when those files are missing or reached through symlink parents,
+`symlink/..` paths, or an alternate `--state`. Publication uses the validated
+canonical parent and basename directly; refusal happens before archive
+verification or any temp open and uses atomic hard-link no-overwrite (`EEXIST`
+for regular files, symlinks, directories, and special files) with no parent
+creation and unchanged daemon path semantics. Protection assumes a trusted
+directory tree and stable symlink aliases (not mount aliases or concurrent
+mutation). Abrupt termination (`SIGKILL`, crash, power loss) can leave a `0600`
+plaintext `<output>.tmp-<pid>-<uuid>` file that needs manual cleanup. On
+Windows, restrict the parent directory's ACL; Unix `0600` is not equivalent to
+a private ACL. The format, resource bounds, platform limitations, and the
+unrecoverable consequence of losing the passphrase are in
 [docs/identity-backup.md](identity-backup.md).
 
 ## Admitting a peer

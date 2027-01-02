@@ -80,6 +80,12 @@ to one path elect at most one winner.
 Restoration writes only into an explicit offline **staging directory**, never into
 live node state and never under the runtime identity filename:
 
+- **File destination, never a trailing separator.** Any `output` ending in `/` or
+  `\` is refused **before** archive verification or any file open. A trailing
+  separator is ambiguous: `dirname("live/")` names the *parent* directory while
+  string-concatenated temporary names such as `live/.tmp-…` would be created
+  *inside* `live/`. Constructing publication from canonical parent and basename
+  below removes that divergence altogether.
 - **Reserved basename and Windows aliases.** Any output named `identity.json` is
   refused, case-insensitively, along with its common 8.3 short-name forms
   (`identi~N.jso` / `identi~N.json`, hex `N`) and ambiguous Windows spellings:
@@ -90,48 +96,68 @@ live node state and never under the runtime identity filename:
   extension). Use a distinct staging name such as `recovered-identity.json`. An
   8.3 short name cannot overwrite an existing `identity.json` either, because
   hard-link publication refuses every existing entry.
-- **Existing parent only; live state directories excluded.** The output parent
-  directory must already exist and be a directory; restore never creates a parent
-  or state directory. The canonical parent must not be, or lie anywhere inside,
-  either:
-  - the **configured live state directory**: `dirname(statePath)` where `statePath`
-    is `--state` (or the platform default when `--state` is omitted); or
-  - the **platform-default live state directory**:
-    `dirname(defaultStatePath(process.env))`, computed from `PEERHAILER_HOME`,
-    `XDG_CONFIG_HOME`, `APPDATA`, or `HOME`/`USERPROFILE` exactly as normal startup
-    computes it — even when `--state` selects a different directory.
+- **Existing parent only; raw and runtime-derived live state directories
+  excluded.** The output parent directory must already exist and be a directory;
+  restore never creates a parent or state directory. For each of the **configured
+  state path** (`statePath` from `--state`, or the platform default when omitted)
+  and the **platform-default state path** (`defaultStatePath(process.env)`,
+  computed from `PEERHAILER_HOME`, `XDG_CONFIG_HOME`, `APPDATA`, or
+  `HOME`/`USERPROFILE` even when `--state` selects another directory), restore
+  excludes the entire subtree of:
+  1. the **raw state parent** `dirname(statePath)` — where kernel-resolved raw
+     state I/O and `state.js` string-appended files (`<statePath>.lock`,
+     `<statePath>.tmp-<pid>`) land; and
+  2. the canonical directories of the **runtime's lexical path helpers** —
+     `defaultIdentityPath(statePath)` and `sidecarPath(name, statePath)` for
+     `route-replay.json`, `route-keys.json`, and `route-observations.json` —
+     which compute `join(dirname(statePath), name)`.
 
-  Refusing those directory subtrees covers missing **and** existing entries alike:
-  `directory.json`, live `identity.json`, state writer locks (`directory.json.lock`),
-  migration locks (`identity.json.migration.lock`), routing sidecars
-  (`route-replay.json`, `route-keys.json`, `route-observations.json`), and any other
-  file or subdirectory placed under live state.
-- **Filesystem identity, not lexical spelling.** Canonical parent and live-state
-  directory paths are computed with `realpathSync.native` on the raw parent paths
-  (falling back to lexical resolution only for a live state directory that does
-  not exist yet). This resolves symlinked parents, symlinked `--state` paths, and
-  `symlink/..` components in kernel traversal order — the same order `open` and
-  `link` use — rather than Node's lexical `resolve()` or the non-native JS
-  `realpathSync` shim. A symlink `alias -> live` therefore cannot bypass the live
-  state check, and neither can `link-to-subdir/..` landing back in a live state
-  directory. A symlink pointing to an ordinary, non-live staging directory is
-  fine when the output basename and canonical target directory pass all checks.
+  Both are excluded because stable `symlink/..` paths make them diverge. Example:
+  with `work/sneaky -> live/sub` and `statePath = work/sneaky/../directory.json`,
+  kernel I/O on raw `statePath` resolves into `live/`, whereas `sidecarPath` and
+  `defaultIdentityPath` use `path.join` and land in `work/`
+  (`work/route-keys.json`, `work/identity.json`). Protecting only the raw parent
+  would leave `work/route-keys.json` writable. Normal daemon/runtime path
+  semantics are deliberately **unchanged**; only the restore destination policy
+  refuses all of these derived directories.
+
+  Refusing these directory subtrees covers missing **and** existing entries alike:
+  state files, live `identity.json`, state writer locks, migration locks,
+  routing sidecars, and anything else placed inside them.
+- **Kernel-order filesystem identity.** Canonical parent and protected directory
+  paths are computed with `realpathSync.native` on the raw parent paths (falling
+  back to lexical resolution only for a live directory that does not exist yet).
+  This resolves symlinked parents, symlinked `--state` paths, and `symlink/..`
+  components in kernel traversal order — the same order `open` and `link` use —
+  rather than Node's lexical `resolve()` or the non-native JS `realpathSync` shim.
+  A symlink pointing to an ordinary, non-live staging directory is fine when the
+  output basename and canonical target directory pass all checks.
+- **Publication uses only validated canonical parent + basename.** After policy
+  validation, `restoreIdentity` publishes to
+  `join(canonicalParent, validatedBasename)` and uses **that exact path** for
+  creating the `<destination>.tmp-<pid>-<uuid>` temporary file, as the `linkSync`
+  target, for directory `fsync`, and for conditional cleanup. The raw caller
+  string is never reused for publication, so checked path and written path are
+  the same object.
 
 The same policy is enforced at the library boundary: `restoreIdentity` accepts an
 optional `statePath` matching the CLI's `--state` (defaulting to
 `defaultStatePath(process.env)`), and always also checks the platform-default
-state directory. In the CLI, policy refusal happens before the passphrase is
-read, so a refused path neither consumes stdin nor reveals whether an archive
-passphrase is correct. Restore never loads the live identity and never calls the
+derivations. In the CLI, policy refusal happens before the passphrase is read, so
+a refused path neither consumes stdin nor reveals whether an archive passphrase
+is correct. Restore never loads the live identity and never calls the
 initializing or migrating loader. `--state` is not needed for a normal offline
 restore, and restore neither reads nor writes `--state`. No listener is opened, no
 daemon is started, and no network I/O occurs.
 
-This policy protects against mis-selected destinations and stable filesystem
-aliases within a **trusted** directory tree. It is not a defense against an
+This policy protects against mis-selected destinations and **stable symlink
+aliases** within a **trusted** directory tree. It is not a defense against an
 attacker who can concurrently replace symlinks or directory entries in the
-destination path; the trusted-directory boundary below still applies, as does the
-Windows ACL limitation.
+destination path, and it does not claim protection against **unrelated mount
+aliases** (for example a bind mount or second mount point presenting the same
+underlying directory under a different path, which `realpath` does not unify).
+The trusted-directory boundary below still applies, as does the Windows ACL
+limitation.
 
 ## Version-1 format
 

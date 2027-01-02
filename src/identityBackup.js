@@ -34,15 +34,16 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
+  defaultIdentityPath,
   fingerprint,
   readBoundedRegularFile,
   readCompleteIdentity,
   validateCompleteIdentity,
 } from "./identity.js";
-import { defaultStatePath } from "./state.js";
+import { defaultStatePath, sidecarPath } from "./state.js";
 
 export const BACKUP_FORMAT = "peerhailer-identity-backup";
 export const BACKUP_VERSION = 1;
@@ -447,36 +448,51 @@ function isSameOrInsideDirectory(candidate, root) {
 /**
  * Staging-only destination policy shared by `restoreIdentity` and the CLI.
  *
- * - The basename must be an ordinary new staging filename, never `identity.json`
+ * - The output must name a file, never end with a path separator (`/` or `\`), and
+ *   have a basename that is an ordinary new staging filename: never `identity.json`
  *   or a case/short-name/Windows alias, and never an alternate-stream spelling.
  * - The parent directory must already exist as a directory (restore never creates
  *   one). Its canonical path comes from `realpathSync.native` on the raw parent
  *   path (matching kernel symlink and `..` traversal order used by link/open), so
  *   symlinked parents and aliases are compared by filesystem identity, not spelling.
- * - Neither the canonical parent nor any ancestor below it may be the configured
- *   live state directory (`dirname(statePath)`) or the platform-default live state
- *   directory (`dirname(defaultStatePath(process.env))`). Refusing the directory
- *   subtree covers missing and existing state files, `identity.json`, writer and
- *   migration locks, routing sidecars, and arbitrary files placed under live state.
+ * - Neither the canonical parent nor any ancestor below it may be inside the
+ *   protected live state directories. For each of the configured state path
+ *   (`statePath`, or its default) and platform-default state path
+ *   (`defaultStatePath(process.env)`), those directories are:
+ *   (a) the raw parent `dirname(statePath)`, which is where kernel-resolved raw
+ *       state file I/O, `${statePath}.lock` and `${statePath}.tmp-*` land; and
+ *   (b) the canonical directories of the runtime's lexical path helpers
+ *       `defaultIdentityPath(statePath)` and `sidecarPath(name, statePath)` for the
+ *       daemon's routing sidecars, which use `join(dirname(statePath), name)` and
+ *       therefore normalize `symlink/..` differently from raw state-path I/O.
+ *   Refusing these directory subtrees covers missing and existing state files,
+ *   `identity.json`, writer/migration locks, routing sidecars, and anything else
+ *   under either derivation. Daemon/runtime path semantics are untouched.
  *
- * As with publication itself, the trusted-directory boundary applies: this
- * protects against mis-selected paths and stable symlink aliases, not against an
- * attacker concurrently replacing entries inside an untrusted directory.
+ * As with publication itself, the trusted-directory/stable-alias boundary applies:
+ * this protects against mis-selected paths and stable symlink aliases, not against
+ * unrelated mount (bind-mount) aliases or concurrent mutation of path entries.
  *
  * @param {string} outputPath
  * @param {{statePath?: string | undefined}} [options]
+ * @returns {string} validated publication path: join(canonicalParent, validatedBasename)
  */
 export function assertOfflineRestoreDestination(outputPath, { statePath } = {}) {
   if (typeof outputPath !== "string" || outputPath.length === 0 || outputPath.includes("\0")) {
     throw new Error("restore output must be a non-empty path without NUL bytes");
   }
+  if (outputPath.endsWith("/") || outputPath.endsWith("\\")) {
+    throw new Error("restore output must be a file path, not a path ending with a separator");
+  }
   if (statePath !== undefined && (typeof statePath !== "string" || statePath.length === 0)) {
     throw new Error("restore statePath must be a non-empty path string when provided");
   }
-  assertStagingBasename(basename(outputPath));
+  const base = basename(outputPath);
+  assertStagingBasename(base);
 
   // Keep the raw dirname and use native realpath so symlink/.. resolves in kernel
-  // order; publication likewise uses the original outputPath spelling.
+  // order. Publication below uses ONLY the validated canonicalParent + base pair,
+  // never the raw caller string, so check and publication paths cannot diverge.
   const parent = dirname(outputPath);
   let canonicalParent;
   try {
@@ -490,10 +506,30 @@ export function assertOfflineRestoreDestination(outputPath, { statePath } = {}) 
 
   const configuredStatePath = statePath ?? defaultStatePath(process.env);
   const platformDefaultStatePath = defaultStatePath(process.env);
-  const liveDirectories = [
-    { label: "configured live state directory", path: canonicalPathAllowMissing(dirname(configuredStatePath)) },
-    { label: "platform-default live state directory", path: canonicalPathAllowMissing(dirname(platformDefaultStatePath)) },
-  ];
+  /** @type {{label: string, path: string}[]} */
+  const liveDirectories = [];
+  const seenLiveDirectories = new Set();
+  /** @param {string} label @param {string} directoryPath */
+  const addLiveDirectory = (label, directoryPath) => {
+    const canonical = canonicalPathAllowMissing(directoryPath);
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    if (!seenLiveDirectories.has(key)) {
+      seenLiveDirectories.add(key);
+      liveDirectories.push({ label, path: canonical });
+    }
+  };
+  const stateScopes = /** @type {[label: string, selectedStatePath: string][]} */ ([
+    ["configured live state directory", configuredStatePath],
+    ["platform-default live state directory", platformDefaultStatePath],
+  ]);
+  for (const [scopeLabel, selectedStatePath] of stateScopes) {
+    addLiveDirectory(scopeLabel, dirname(selectedStatePath));
+    addLiveDirectory(`${scopeLabel} identity derivation`, dirname(defaultIdentityPath(selectedStatePath)));
+    for (const sidecarName of ["route-replay.json", "route-keys.json", "route-observations.json"]) {
+      addLiveDirectory(`${scopeLabel} sidecar derivation`, dirname(sidecarPath(sidecarName, selectedStatePath)));
+    }
+  }
+
   for (const { label, path: liveDirectory } of liveDirectories) {
     if (isSameOrInsideDirectory(canonicalParent, liveDirectory)) {
       throw new Error(
@@ -501,23 +537,28 @@ export function assertOfflineRestoreDestination(outputPath, { statePath } = {}) 
       );
     }
   }
+
+  return join(canonicalParent, base);
 }
 
 /**
  * Restore an authenticated, strictly validated identity to a new plaintext staging
  * file. The staging-only destination policy runs before verification or any file
- * open. Verification completes before any temporary output is opened. JSON encoding
+ * open and yields the exact canonical publication path (canonical existing parent
+ * plus validated basename) used for temporary creation, hard link, and cleanup.
+ * Verification completes before any temporary output is opened. JSON encoding
  * preserves the exact key strings; only JSON framing whitespace is newly formatted.
  * Existing destinations, including symlinks and special files, are never replaced.
- * Optional `statePath` is the CLI's selected `--state` path; both its state directory
- * and the platform-default state directory are excluded from staging.
+ * Optional `statePath` is the CLI's selected `--state` path; its raw state parent and
+ * runtime identity/sidecar derivation directories, and the platform-default ones,
+ * are excluded from staging. Daemon path semantics are unchanged.
  *
  * @param {{archivePath: string, outputPath: string, passphrase: string, statePath?: string | undefined}} options
  * @returns {{outputPath: string, fingerprint: string}}
  */
 export function restoreIdentity({ archivePath, outputPath, passphrase, statePath }) {
-  assertOfflineRestoreDestination(outputPath, { statePath });
+  const destination = assertOfflineRestoreDestination(outputPath, { statePath });
   const identity = verifyIdentityBackup({ archivePath, passphrase });
-  publishNewFile(outputPath, `${JSON.stringify(identity, null, 2)}\n`, "restore output");
-  return { outputPath, fingerprint: fingerprint(identity.publicKey) };
+  publishNewFile(destination, `${JSON.stringify(identity, null, 2)}\n`, "restore output");
+  return { outputPath: destination, fingerprint: fingerprint(identity.publicKey) };
 }
