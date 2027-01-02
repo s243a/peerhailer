@@ -221,16 +221,28 @@ test("id / status / peers: no positionals, no options", () => {
   }
 });
 
-test("identity: backup/verify take one archive path and never a passphrase option", () => {
+test("identity: backup/verify/restore take explicit paths and never a passphrase option", () => {
   assert.deepEqual(of("identity backup node.backup").positional, ["identity", "backup", "node.backup"]);
   assert.deepEqual(of("identity verify node.backup").positional, ["identity", "verify", "node.backup"]);
+  assert.deepEqual(of("identity restore node.backup restored.json").positional, [
+    "identity",
+    "restore",
+    "node.backup",
+    "restored.json",
+  ]);
   assert.throws(() => of("identity backup"), /missing argument: output/);
   assert.throws(() => of("identity verify"), /missing argument: archive/);
+  assert.throws(() => of("identity restore"), /missing argument: archive/);
+  assert.throws(() => of("identity restore node.backup"), /missing argument: output/);
   assert.throws(() => of("identity verify node.backup extra"), /unexpected extra argument: extra/);
+  assert.throws(() => of("identity restore a b extra"), /unexpected extra argument: extra/);
   assert.throws(() => of("identity backup node.backup --password not-a-real-secret"), /unknown option --password/);
   assert.throws(() => of("identity verify node.backup --passphrase not-a-real-secret"), /unknown option --passphrase/);
+  assert.throws(() => of("identity restore node.backup out.json --passphrase no"), /unknown option --passphrase/);
+  assert.throws(() => of("identity restore node.backup out.json --output elsewhere"), /unknown option --output/);
   assert.match(helpFor("identity"), /hail identity backup <output>/);
   assert.match(helpFor("identity"), /hail identity verify <archive>/);
+  assert.match(helpFor("identity"), /hail identity restore <archive> <output>/);
 });
 
 test("forget: one required positional (the peer name)", () => {

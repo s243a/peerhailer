@@ -9,14 +9,17 @@ import { StringDecoder } from "node:string_decoder";
 
 import { defaultIdentityPath, fingerprint } from "./identity.js";
 import {
+  assertOfflineRestoreDestination,
   BACKUP_FORMAT,
   BACKUP_LIMITS,
   BACKUP_VERSION,
   createIdentityBackup,
+  restoreIdentity,
   verifyIdentityBackup,
 } from "./identityBackup.js";
 
-const USAGE = "usage: hail identity backup <output> | hail identity verify <archive>";
+const USAGE =
+  "usage: hail identity backup <output> | hail identity verify <archive> | hail identity restore <archive> <output>";
 const MAX_PIPED_INPUT = BACKUP_LIMITS.passphraseBytes * 2 + 16;
 
 /**
@@ -151,11 +154,11 @@ async function readPassphrase(confirm) {
 
 /**
  * Execute before the normal CLI loads directory state or calls loadIdentity.
- * Success output contains only the archive path, format, and public fingerprint.
+ * Success output contains only a path, format or action label, and public fingerprint.
  *
- * @param {{action: string | undefined, archivePath: string | undefined, statePath: string}} options
+ * @param {{action: string | undefined, archivePath: string | undefined, outputPath?: string | undefined, statePath: string}} options
  */
-export async function runIdentityBackupCommand({ action, archivePath, statePath }) {
+export async function runIdentityBackupCommand({ action, archivePath, outputPath, statePath }) {
   if (action === "backup" && archivePath) {
     const passphrase = await readPassphrase(true);
     const result = createIdentityBackup({
@@ -172,6 +175,15 @@ export async function runIdentityBackupCommand({ action, archivePath, statePath 
     process.stdout.write(
       `verified ${BACKUP_FORMAT} version ${BACKUP_VERSION}\nidentity: ${fingerprint(identity.publicKey)}\n`,
     );
+    return;
+  }
+  if (action === "restore" && archivePath && outputPath) {
+    // Fail closed before prompting for a passphrase on a non-staging destination;
+    // restoreIdentity applies the same policy again at the library boundary.
+    assertOfflineRestoreDestination(outputPath, { statePath });
+    const passphrase = await readPassphrase(false);
+    const result = restoreIdentity({ archivePath, outputPath, passphrase, statePath });
+    process.stdout.write(`restored offline identity to new plaintext file: ${result.outputPath}\nidentity: ${result.fingerprint}\n`);
     return;
   }
   throw new Error(USAGE);
