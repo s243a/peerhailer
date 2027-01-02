@@ -81,10 +81,18 @@ node bin/hail.js identity restore ./node.backup.json ./recovered-identity.json
 ```
 
 Restore takes one passphrase line from piped stdin or hidden interactive input.
-It requires an existing trusted parent directory, refuses every existing output
-entry (including symlinks and special files), and refuses the default live
-identity path. On Windows, restrict the parent directory's ACL; Unix `0600` is
-not equivalent to a private ACL. The format, resource bounds, platform
+It writes only to an explicit staging filename in an existing trusted parent
+directory: `identity.json` (including case, short-name, trailing-dot/space, and
+alternate-stream aliases) is reserved everywhere, and both the configured
+`--state` directory and the platform-default state directory (plus their entire
+subtrees, including state files, `identity.json`, locks, and routing sidecars) are
+refused even when those files are missing or reached through symlink parents,
+`symlink/..` paths, or an alternate `--state`. Refusal uses atomic hard-link
+no-overwrite (`EEXIST` for regular files, symlinks, directories, and special
+files) and never creates parent directories. Abrupt termination (`SIGKILL`,
+crash, power loss) can leave a `0600` plaintext `<output>.tmp-<pid>-<uuid>` file
+that needs manual cleanup. On Windows, restrict the parent directory's ACL; Unix
+`0600` is not equivalent to a private ACL. The format, resource bounds, platform
 limitations, and the unrecoverable consequence of losing the passphrase are in
 [docs/identity-backup.md](identity-backup.md).
 
@@ -202,6 +210,7 @@ node bin/hail.js daemon --port 7645 --hail-on wlan0,tailscale0 --ui
 
 ```
 [ui] http://127.0.0.1:7645
+[daemon] hails on http://127.0.0.1:7645
 [daemon] hails on http://192.168.1.68:7645
 [daemon] hails on http://100.106.139.76:7645
 ```

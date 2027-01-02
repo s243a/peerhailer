@@ -9,7 +9,9 @@
  *
  * Creation reads a complete identity without loadIdentity's initialization or
  * migration paths. Verification only reads. Restoration is a separate, explicit
- * new-path operation that writes plaintext keys and never selects a live identity.
+ * new-path staging operation that writes plaintext keys, refuses live state
+ * directories and the identity.json filename (including aliases), and never
+ * selects or replaces a live identity.
  * Node's standard library is the entire implementation dependency.
  *
  * @module identityBackup
@@ -27,10 +29,12 @@ import {
   fsyncSync,
   linkSync,
   openSync,
+  realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import {
   fingerprint,
@@ -38,6 +42,7 @@ import {
   readCompleteIdentity,
   validateCompleteIdentity,
 } from "./identity.js";
+import { defaultStatePath } from "./state.js";
 
 export const BACKUP_FORMAT = "peerhailer-identity-backup";
 export const BACKUP_VERSION = 1;
@@ -362,16 +367,156 @@ export function verifyIdentityBackup({ archivePath, passphrase }) {
   }
 }
 
+const RESERVED_IDENTITY_BASENAME = "identity.json";
+const WINDOWS_DEVICE_STEMS = new Set([
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]);
+
 /**
- * Restore an authenticated, strictly validated identity to a new plaintext file.
- * Verification completes before any temporary output is opened. JSON encoding
+ * Refuse the runtime identity filename and Windows spellings that alias it or name
+ * something other than an ordinary staging file: case variants, trailing dots or
+ * spaces, 8.3 short-name patterns, alternate data streams (`:`), backslash
+ * separators, control characters, and DOS device names.
+ *
+ * @param {string} base
+ */
+function assertStagingBasename(base) {
+  if (base.length === 0 || base === "." || base === "..") {
+    throw new Error("restore output must name a staging file, not a directory");
+  }
+  if (base.includes(":")) {
+    throw new Error("restore output filename must not contain ':' (alternate data streams or drive syntax)");
+  }
+  if (base.includes("\\")) {
+    throw new Error("restore output filename must not contain '\\' (ambiguous separator spelling)");
+  }
+  if (/[\x00-\x1f\x7f]/.test(base)) {
+    throw new Error("restore output filename must not contain control characters");
+  }
+  if (/[ .]$/.test(base)) {
+    throw new Error("restore output filename must not end with a dot or space (ambiguous Windows spelling)");
+  }
+  const lower = base.toLowerCase();
+  if (lower === RESERVED_IDENTITY_BASENAME || /^identi~[0-9a-f]+\.jso(?:n)?$/.test(lower)) {
+    throw new Error(
+      `restore output uses reserved runtime identity filename ${RESERVED_IDENTITY_BASENAME} (or an alias); choose a staging filename such as recovered-identity.json`,
+    );
+  }
+  const stem = lower.split(".")[0] ?? "";
+  if (WINDOWS_DEVICE_STEMS.has(stem)) {
+    throw new Error("restore output filename must not be a reserved Windows device name");
+  }
+}
+
+/**
+ * Canonicalize a directory path even if it does not exist yet. The native
+ * realpathSync.native binding is called on the raw path so libuv / realpath(3)
+ * resolves symlinks and `..` segments in filesystem order; non-native
+ * realpathSync runs a JS shim that lexically collapses `symlink/..`, unlike the
+ * kernel link/open syscalls used for publication. Only when the path is not an
+ * existing directory do we fall back to lexical resolve(): a real output parent
+ * can only be inside `target` if `target`'s kernel ancestor chain exists.
+ *
+ * @param {string} target
+ * @returns {string}
+ */
+function canonicalPathAllowMissing(target) {
+  try {
+    return realpathSync.native(target);
+  } catch (cause) {
+    const code = /** @type {NodeJS.ErrnoException} */ (cause)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw cause;
+    return resolve(target);
+  }
+}
+
+/**
+ * @param {string} candidate
+ * @param {string} root
+ * @returns {boolean}
+ */
+function isSameOrInsideDirectory(candidate, root) {
+  const child = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const base = process.platform === "win32" ? root.toLowerCase() : root;
+  const rel = relative(base, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Staging-only destination policy shared by `restoreIdentity` and the CLI.
+ *
+ * - The basename must be an ordinary new staging filename, never `identity.json`
+ *   or a case/short-name/Windows alias, and never an alternate-stream spelling.
+ * - The parent directory must already exist as a directory (restore never creates
+ *   one). Its canonical path comes from `realpathSync.native` on the raw parent
+ *   path (matching kernel symlink and `..` traversal order used by link/open), so
+ *   symlinked parents and aliases are compared by filesystem identity, not spelling.
+ * - Neither the canonical parent nor any ancestor below it may be the configured
+ *   live state directory (`dirname(statePath)`) or the platform-default live state
+ *   directory (`dirname(defaultStatePath(process.env))`). Refusing the directory
+ *   subtree covers missing and existing state files, `identity.json`, writer and
+ *   migration locks, routing sidecars, and arbitrary files placed under live state.
+ *
+ * As with publication itself, the trusted-directory boundary applies: this
+ * protects against mis-selected paths and stable symlink aliases, not against an
+ * attacker concurrently replacing entries inside an untrusted directory.
+ *
+ * @param {string} outputPath
+ * @param {{statePath?: string | undefined}} [options]
+ */
+export function assertOfflineRestoreDestination(outputPath, { statePath } = {}) {
+  if (typeof outputPath !== "string" || outputPath.length === 0 || outputPath.includes("\0")) {
+    throw new Error("restore output must be a non-empty path without NUL bytes");
+  }
+  if (statePath !== undefined && (typeof statePath !== "string" || statePath.length === 0)) {
+    throw new Error("restore statePath must be a non-empty path string when provided");
+  }
+  assertStagingBasename(basename(outputPath));
+
+  // Keep the raw dirname and use native realpath so symlink/.. resolves in kernel
+  // order; publication likewise uses the original outputPath spelling.
+  const parent = dirname(outputPath);
+  let canonicalParent;
+  try {
+    canonicalParent = realpathSync.native(parent);
+    if (!statSync(canonicalParent).isDirectory()) {
+      throw new Error("not a directory");
+    }
+  } catch (cause) {
+    throw new Error(`restore output parent directory must already exist and be a directory: ${parent}`, { cause });
+  }
+
+  const configuredStatePath = statePath ?? defaultStatePath(process.env);
+  const platformDefaultStatePath = defaultStatePath(process.env);
+  const liveDirectories = [
+    { label: "configured live state directory", path: canonicalPathAllowMissing(dirname(configuredStatePath)) },
+    { label: "platform-default live state directory", path: canonicalPathAllowMissing(dirname(platformDefaultStatePath)) },
+  ];
+  for (const { label, path: liveDirectory } of liveDirectories) {
+    if (isSameOrInsideDirectory(canonicalParent, liveDirectory)) {
+      throw new Error(
+        `refusing to restore into the ${label} (${liveDirectory}); choose an offline staging directory outside live state`,
+      );
+    }
+  }
+}
+
+/**
+ * Restore an authenticated, strictly validated identity to a new plaintext staging
+ * file. The staging-only destination policy runs before verification or any file
+ * open. Verification completes before any temporary output is opened. JSON encoding
  * preserves the exact key strings; only JSON framing whitespace is newly formatted.
  * Existing destinations, including symlinks and special files, are never replaced.
+ * Optional `statePath` is the CLI's selected `--state` path; both its state directory
+ * and the platform-default state directory are excluded from staging.
  *
- * @param {{archivePath: string, outputPath: string, passphrase: string}} options
+ * @param {{archivePath: string, outputPath: string, passphrase: string, statePath?: string | undefined}} options
  * @returns {{outputPath: string, fingerprint: string}}
  */
-export function restoreIdentity({ archivePath, outputPath, passphrase }) {
+export function restoreIdentity({ archivePath, outputPath, passphrase, statePath }) {
+  assertOfflineRestoreDestination(outputPath, { statePath });
   const identity = verifyIdentityBackup({ archivePath, passphrase });
   publishNewFile(outputPath, `${JSON.stringify(identity, null, 2)}\n`, "restore output");
   return { outputPath, fingerprint: fingerprint(identity.publicKey) };

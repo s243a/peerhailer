@@ -54,7 +54,9 @@ node bin/hail.js identity restore ./node.backup.json ./recovered-identity.json
 ```
 
 Pass the archive passphrase on one piped stdin line or enter it at the hidden
-prompt. Restoration performs the same bounded archive read, authentication,
+prompt. The destination policy below runs before the passphrase prompt in the CLI
+(and again inside `restoreIdentity` before verification or any file open).
+Restoration then performs the same bounded archive read, authentication,
 decryption, exact payload shape check, and complete Ed25519/X25519 key-pair
 validation used by `identity verify` **before opening any output file**. Public
 PEM strings are written back with their original line endings, wrapping, and
@@ -73,13 +75,63 @@ files such as FIFOs. Refusal is enforced by atomic hard-link creation rather tha
 an overwrite-prone rename or a check-then-write sequence. Concurrent restorations
 to one path elect at most one winner.
 
-The parent directory of the new output must already exist and be trusted. Restore
-never creates the parent, the default state directory, or any directory/trust
-sidecar. The CLI also refuses the default live `identity.json` path derived from
-`--state` (or the platform default when `--state` is omitted). It never loads that
-live identity and never calls the initializing or migrating loader. `--state` is
-not needed for a normal offline restore. As with backup and verification, no
-listener is opened, no daemon is started, and no network I/O occurs.
+### Staging-only destination policy
+
+Restoration writes only into an explicit offline **staging directory**, never into
+live node state and never under the runtime identity filename:
+
+- **Reserved basename and Windows aliases.** Any output named `identity.json` is
+  refused, case-insensitively, along with its common 8.3 short-name forms
+  (`identi~N.jso` / `identi~N.json`, hex `N`) and ambiguous Windows spellings:
+  trailing dot or space (`identity.json.`, `name.json `), alternate data streams
+  or drive syntax (`identity.json::$DATA`, `name:stream`, any `:` in the basename),
+  backslashes (`\`) in the basename, control characters, and DOS device names
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an
+  extension). Use a distinct staging name such as `recovered-identity.json`. An
+  8.3 short name cannot overwrite an existing `identity.json` either, because
+  hard-link publication refuses every existing entry.
+- **Existing parent only; live state directories excluded.** The output parent
+  directory must already exist and be a directory; restore never creates a parent
+  or state directory. The canonical parent must not be, or lie anywhere inside,
+  either:
+  - the **configured live state directory**: `dirname(statePath)` where `statePath`
+    is `--state` (or the platform default when `--state` is omitted); or
+  - the **platform-default live state directory**:
+    `dirname(defaultStatePath(process.env))`, computed from `PEERHAILER_HOME`,
+    `XDG_CONFIG_HOME`, `APPDATA`, or `HOME`/`USERPROFILE` exactly as normal startup
+    computes it — even when `--state` selects a different directory.
+
+  Refusing those directory subtrees covers missing **and** existing entries alike:
+  `directory.json`, live `identity.json`, state writer locks (`directory.json.lock`),
+  migration locks (`identity.json.migration.lock`), routing sidecars
+  (`route-replay.json`, `route-keys.json`, `route-observations.json`), and any other
+  file or subdirectory placed under live state.
+- **Filesystem identity, not lexical spelling.** Canonical parent and live-state
+  directory paths are computed with `realpathSync.native` on the raw parent paths
+  (falling back to lexical resolution only for a live state directory that does
+  not exist yet). This resolves symlinked parents, symlinked `--state` paths, and
+  `symlink/..` components in kernel traversal order — the same order `open` and
+  `link` use — rather than Node's lexical `resolve()` or the non-native JS
+  `realpathSync` shim. A symlink `alias -> live` therefore cannot bypass the live
+  state check, and neither can `link-to-subdir/..` landing back in a live state
+  directory. A symlink pointing to an ordinary, non-live staging directory is
+  fine when the output basename and canonical target directory pass all checks.
+
+The same policy is enforced at the library boundary: `restoreIdentity` accepts an
+optional `statePath` matching the CLI's `--state` (defaulting to
+`defaultStatePath(process.env)`), and always also checks the platform-default
+state directory. In the CLI, policy refusal happens before the passphrase is
+read, so a refused path neither consumes stdin nor reveals whether an archive
+passphrase is correct. Restore never loads the live identity and never calls the
+initializing or migrating loader. `--state` is not needed for a normal offline
+restore, and restore neither reads nor writes `--state`. No listener is opened, no
+daemon is started, and no network I/O occurs.
+
+This policy protects against mis-selected destinations and stable filesystem
+aliases within a **trusted** directory tree. It is not a defense against an
+attacker who can concurrently replace symlinks or directory entries in the
+destination path; the trusted-directory boundary below still applies, as does the
+Windows ACL limitation.
 
 ## Version-1 format
 
@@ -170,6 +222,18 @@ destination: a failed open, write, or link either leaves no destination or leave
 an existing destination unchanged, and temporary files owned by the invocation
 are removed on ordinary failure. Hard-link publication cannot prove durability
 against every power loss or unclean process termination on every platform.
+
+**Abrupt termination can leave plaintext temporary files.** Cleanup runs in a
+`finally` block, which executes on ordinary errors and catchable exits but cannot
+run on `SIGKILL`, a process crash/abort, power loss, or a forced OS shutdown. If
+restore is terminated abruptly after opening its temporary file, a file named
+`<output>.tmp-<pid>-<uuid>` can remain in the destination directory containing
+complete or partial **plaintext private-key material** (mode `0600` on Unix;
+inherited directory ACL on Windows). After any unclean termination, inspect the
+staging directory for `*.tmp-*` entries and securely remove stale restore
+temporary files before reusing or discarding the staging directory. Never rename
+or install such a leftover as a live identity, and never treat it as a verified
+output.
 
 The important platform qualifications are:
 

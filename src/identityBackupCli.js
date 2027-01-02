@@ -1,3 +1,10 @@
+/**
+ * CLI-only passphrase handling for offline identity backups. Keeping this apart
+ * from the archive implementation makes it harder for a library caller to mistake
+ * a passphrase for printable output. Passphrases arrive on stdin, never in argv.
+ *
+ * @module identityBackupCli
+ */
 import { StringDecoder } from "node:string_decoder";
 
 import { defaultIdentityPath, fingerprint } from "./identity.js";
