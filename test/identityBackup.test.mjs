@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createCipheriv, scryptSync } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -21,9 +23,9 @@ import {
 } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   BACKUP_FORMAT,
@@ -1440,13 +1442,137 @@ test("restore refuses the configured state file, sidecars, and locks even when m
   assertFixtureUntouched(value);
 });
 
-// Filesystem open/link instrumentation (round-2 review controls).
+// Filesystem open/link instrumentation (round-2 review controls, Node 22-aware classifier).
 // Library calls run synchronously inside try/finally with syncBuiltinESMExports so
 // named ESM `openSync`/`linkSync` bindings in identityBackup.js are genuinely wrapped.
 // CLI children are preloaded with an equivalent CJS spy via NODE_OPTIONS --require.
 // Both record EVERY openSync/linkSync attempt rather than relying on post-cleanup listings.
+//
+// Node 20 reads ESM source in C++ internals without calling JS `fs.openSync`, whereas
+// Node 22's `getSourceSync` (`node:internal/modules/esm/load`) calls `readFileSync` ->
+// `openSync(url, "r")` with a `file:` URL object. Read-only `'r'` opens are NOT broadly
+// ignored: `publishNewFile` itself opens the destination directory with `'r'` for fsync,
+// and archive reads are opens of the archive path. A call is counted as a module read
+// ONLY when every independent provenance signal holds together (URL object + file:
+// protocol + exact string flag `'r'` + ESM loader source-reader stack frame + resolved
+// JS-module path (`.js`/`.mjs`/`.cjs`) inside allowed module roots (default `bin/`/`src/`)), and it never targets `archivePath`.
 
 const requireCjs = createRequire(import.meta.url);
+const MODULE_LOAD_ROOTS = [join(REPO, "bin"), join(REPO, "src")];
+
+function openCallRecord(path, flags) {
+  const isUrl = path instanceof URL;
+  return {
+    op: "open",
+    path: String(path),
+    isUrl,
+    urlProtocol: isUrl ? path.protocol : null,
+    flags: typeof flags === "number" ? flags : String(flags),
+    stack: String(new Error().stack || "").split("\n").slice(0, 12).join("\n"),
+  };
+}
+
+function isPathInsideRoot(targetPath, root) {
+  const rel = relative(root, targetPath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function callTargetFsPath(call) {
+  if (!call || typeof call.path !== "string") return "";
+  if (call.isUrl === true && call.urlProtocol === "file:") {
+    try {
+      return fileURLToPath(call.path);
+    } catch {
+      return "";
+    }
+  }
+  return call.path;
+}
+
+function isModuleLoaderReadOpen(call, moduleRoots = MODULE_LOAD_ROOTS) {
+  if (!Array.isArray(moduleRoots)) moduleRoots = MODULE_LOAD_ROOTS;
+  if (
+    !call ||
+    typeof call !== "object" ||
+    call.op !== "open" ||
+    call.flags !== "r" ||
+    call.isUrl !== true ||
+    call.urlProtocol !== "file:" ||
+    typeof call.path !== "string" ||
+    !call.path.startsWith("file://") ||
+    typeof call.stack !== "string" ||
+    !call.stack.includes("node:internal/modules/esm/load")
+  ) {
+    return false;
+  }
+  const target = callTargetFsPath(call);
+  return /\.[cm]?js$/.test(target) && moduleRoots.some((root) => isPathInsideRoot(target, root));
+}
+
+/**
+ * Exhaustive, disjoint 5-way partition of recorded spy calls:
+ *   { moduleReads, archiveReads, tempOpens, linkCalls, unexpected }
+ * Only `moduleReads` are non-forbidden for policy refusals; the other four buckets
+ * (plus anything else in `unexpected`) must all be empty on a policy refusal.
+ */
+function classifyFsSpyCalls(calls, { archivePath, moduleRoots = MODULE_LOAD_ROOTS } = {}) {
+  const buckets = { moduleReads: [], archiveReads: [], tempOpens: [], linkCalls: [], unexpected: [] };
+  const archiveFsPath = archivePath === undefined ? null : resolve(archivePath);
+  for (const call of calls) {
+    const target = callTargetFsPath(call);
+    if (
+      call &&
+      call.op === "open" &&
+      archiveFsPath !== null &&
+      target !== "" &&
+      !target.startsWith("file:") &&
+      resolve(target) === archiveFsPath
+    ) {
+      buckets.archiveReads.push(call);
+      continue;
+    }
+    if (call && call.op === "link") {
+      buckets.linkCalls.push(call);
+      continue;
+    }
+    if (isModuleLoaderReadOpen(call, moduleRoots)) {
+      buckets.moduleReads.push(call);
+      continue;
+    }
+    if (
+      call &&
+      call.op === "open" &&
+      (call.flags === "wx" ||
+        call.flags === "w" ||
+        call.flags === "w+" ||
+        (typeof call.path === "string" && basename(call.path).includes(".tmp-")))
+    ) {
+      buckets.tempOpens.push(call);
+      continue;
+    }
+    buckets.unexpected.push(call);
+  }
+  return buckets;
+}
+
+function forbiddenSpyCalls(buckets) {
+  return [
+    ...buckets.archiveReads.map((call) => ({ bucket: "archiveReads", call })),
+    ...buckets.tempOpens.map((call) => ({ bucket: "tempOpens", call })),
+    ...buckets.linkCalls.map((call) => ({ bucket: "linkCalls", call })),
+    ...buckets.unexpected.map((call) => ({ bucket: "unexpected", call })),
+  ];
+}
+
+function assertNoForbiddenFsCalls(calls, { archivePath, moduleRoots } = {}, message) {
+  const buckets = classifyFsSpyCalls(calls, { archivePath, moduleRoots });
+  assert.deepEqual(
+    forbiddenSpyCalls(buckets),
+    [],
+    message ?? "no archive reads, temporary/write opens, links or unexpected filesystem opens are permitted",
+  );
+  return buckets;
+}
 
 function instrumentLibraryFs() {
   const fsCjs = requireCjs("node:fs");
@@ -1454,7 +1580,7 @@ function instrumentLibraryFs() {
   const originalLinkSync = fsCjs.linkSync;
   const calls = [];
   fsCjs.openSync = function instrumentedOpen(path, flags, ...rest) {
-    calls.push({ op: "open", path: String(path), flags: typeof flags === "number" ? flags : String(flags) });
+    calls.push(openCallRecord(path, flags));
     return originalOpenSync.call(this, path, flags, ...rest);
   };
   fsCjs.linkSync = function instrumentedLink(from, to) {
@@ -1480,7 +1606,15 @@ const originalLinkSync = fs.linkSync;
 const originalWriteFileSync = fs.writeFileSync;
 const calls = [];
 fs.openSync = function instrumentedOpen(path, flags, ...rest) {
-  calls.push({ op: "open", path: String(path), flags: typeof flags === "number" ? flags : String(flags) });
+  const isUrl = path instanceof URL;
+  calls.push({
+    op: "open",
+    path: String(path),
+    isUrl,
+    urlProtocol: isUrl ? path.protocol : null,
+    flags: typeof flags === "number" ? flags : String(flags),
+    stack: String(new Error().stack || "").split("\\n").slice(0, 12).join("\\n"),
+  });
   return originalOpenSync.call(this, path, flags, ...rest);
 };
 fs.linkSync = function instrumentedLink(from, to) {
@@ -1529,10 +1663,10 @@ function expectLibraryRefusalNoOpen({ archivePath, outputPath, statePath, passph
   assert.equal(error.message.includes(passphrase), false, "passphrase leaked in refusal message");
   assert.equal(error.message.includes(identity.privateKey), false, "private key leaked in refusal message");
   assert.equal(error.message.includes(identity.sealPrivateKey), false, "seal private key leaked in refusal message");
-  assert.deepEqual(
+  assertNoForbiddenFsCalls(
     spy.calls,
-    [],
-    "library policy refusal must make zero openSync and zero linkSync calls (no archive read, no temp open, no link)",
+    { archivePath },
+    "library policy refusal must make zero archive reads, zero temp/write opens and zero links (only verified ESM-loader module reads are separated)",
   );
 }
 
@@ -1542,10 +1676,10 @@ async function expectCliRefusalNoOpen(runCli, archivePath, outputPath, statePath
   assert.equal(result.stdout, "");
   assert.match(result.stderr, pattern);
   assertNoSecrets(result, identity);
-  assert.deepEqual(
+  assertNoForbiddenFsCalls(
     calls,
-    [],
-    "CLI policy refusal must make zero openSync and zero linkSync calls (no archive read, no temp open, no link)",
+    { archivePath },
+    "CLI policy refusal must make zero archive reads, zero temp/write opens and zero links (only verified ESM-loader module reads are separated)",
   );
 }
 
@@ -1644,15 +1778,44 @@ test("restore refuses trailing separators before any open and publishes via vali
 });
 
 function assertLibraryPublicationCalls(calls, archivePath, canonicalDest) {
-  const tempPathPrefix = `${canonicalDest}.tmp-`;
-  const tempOpens = calls.filter((call) => call.op === "open" && call.flags === "wx");
-  assert.equal(tempOpens.length, 1, "expected exactly one 'wx' temporary open when publication succeeds");
-  assert.equal(tempOpens[0].path.startsWith(tempPathPrefix), true, "temporary file was not created from validated canonical destination");
-  assert.equal(dirname(tempOpens[0].path), dirname(canonicalDest));
-  const archiveOpens = calls.filter((call) => call.op === "open" && call.path === archivePath);
-  assert.equal(archiveOpens.length, 1, "expected spy to record the archive open");
-  const links = calls.filter((call) => call.op === "link");
-  assert.deepEqual(links, [{ op: "link", from: tempOpens[0].path, to: canonicalDest }]);
+  const canonicalParent = dirname(canonicalDest);
+  const buckets = classifyFsSpyCalls(calls, { archivePath });
+  const archiveFlag = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+  // 1. Exactly one bounded read-only open on the original archive string path.
+  assert.deepEqual(
+    buckets.archiveReads.map((call) => ({ op: call.op, path: call.path, isUrl: call.isUrl, flags: call.flags })),
+    [{ op: "open", path: archivePath, isUrl: false, flags: archiveFlag }],
+    "expected exactly one bounded read-only open of the archive path",
+  );
+  // 2. Exactly one 'wx' temp open derived from the validated canonical destination.
+  assert.equal(buckets.tempOpens.length, 1, "expected exactly one 'wx' temporary open when publication succeeds");
+  const tempOpen = buckets.tempOpens[0];
+  assert.equal(tempOpen.op, "open");
+  assert.equal(tempOpen.flags, "wx");
+  assert.equal(tempOpen.isUrl, false);
+  assert.equal(tempOpen.path.startsWith(`${canonicalDest}.tmp-`), true, "temporary file was not created from validated canonical destination");
+  assert.equal(dirname(tempOpen.path), canonicalParent);
+  // 3. Exactly one hard link from that temp file to the canonical destination.
+  assert.deepEqual(buckets.linkCalls, [{ op: "link", from: tempOpen.path, to: canonicalDest }]);
+  // 4. The ONLY other permitted non-module open is the publisher's single directory fsync open on canonicalParent.
+  const dirFsyncOpens = buckets.unexpected.filter(
+    (call) => call.op === "open" && call.flags === "r" && call.isUrl === false && call.path === canonicalParent,
+  );
+  assert.equal(dirFsyncOpens.length, 1, "expected exactly one 'r' directory fsync open on canonical parent");
+  assert.deepEqual(
+    buckets.unexpected.filter((call) => !dirFsyncOpens.includes(call)),
+    [],
+    "unexpected non-module open or operation during publication",
+  );
+  // Exact accounting: every recorded call is either a verified module read or one of the four calls above.
+  assert.equal(
+    buckets.moduleReads.length +
+      buckets.archiveReads.length +
+      buckets.tempOpens.length +
+      buckets.linkCalls.length +
+      buckets.unexpected.length,
+    calls.length,
+  );
 }
 
 test("restore reserves runtime identity and sidecar derivation directories for symlink/.. --state", async (t) => {
@@ -1798,5 +1961,299 @@ test("restore reserves runtime identity and sidecar derivation directories for s
     }
     assertNoWriteInDir(platDir, []);
     assertNoWriteInDir(dirname(alternateState), []);
+  });
+});
+
+test("fs-spy classifier separates only genuine ESM-loader reads and catches archive reads, writes and links", async (t) => {
+  await t.test("synthetic boundary table rejects lookalike opens and non-module operations", () => {
+    const probeDir = scratch(t);
+    const archivePath = join(probeDir, "archive.json");
+    writeFileSync(archivePath, "{}\n", { mode: 0o600 });
+    const moduleUrl = pathToFileURL(join(REPO, "src", "cliArgs.js"));
+    const esmStack = [
+      "Error",
+      "    at fs.openSync (/tmp/disposable-spy/fs-spy.cjs:12:17)",
+      "    at Object.readFileSync (node:fs:444:35)",
+      "    at getSourceSync (node:internal/modules/esm/load:45:17)",
+      "    at defaultLoadSync (node:internal/modules/esm/load:161:34)",
+      "    at ModuleLoader.load (node:internal/modules/esm/loader:831:12)",
+    ].join("\n");
+    const appStack = [
+      "Error",
+      "    at fs.openSync (/tmp/disposable-spy/fs-spy.cjs:12:17)",
+      "    at readBoundedRegularFile (/tmp/peerhailer/src/identity.js:82:14)",
+      "    at verifyIdentityBackup (/tmp/peerhailer/src/identityBackup.js:315:20)",
+      "    at restoreIdentity (/tmp/peerhailer/src/identityBackup.js:561:20)",
+    ].join("\n");
+    const goodModuleCall = {
+      op: "open",
+      path: moduleUrl.href,
+      isUrl: true,
+      urlProtocol: "file:",
+      flags: "r",
+      stack: esmStack,
+    };
+
+    const clean = classifyFsSpyCalls([goodModuleCall], { archivePath });
+    assert.equal(clean.moduleReads.length, 1);
+    assert.deepEqual(forbiddenSpyCalls(clean), []);
+    assert.doesNotThrow(() => assertNoForbiddenFsCalls([goodModuleCall], { archivePath }));
+
+    const otherJsInState = join(probeDir, "state-like.js");
+    const negativeCases = [
+      {
+        label: "plain 'r' string-path open of archive (not broadly ignored)",
+        call: { ...goodModuleCall, path: archivePath, isUrl: false, urlProtocol: null, stack: appStack },
+        bucket: "archiveReads",
+      },
+      {
+        label: "'r' URL-object open of archive with forged ESM stack still lands in archiveReads",
+        call: { ...goodModuleCall, path: pathToFileURL(archivePath).href },
+        bucket: "archiveReads",
+      },
+      {
+        label: "numeric O_RDONLY|O_NONBLOCK open of archive",
+        call: { op: "open", path: archivePath, isUrl: false, urlProtocol: null, flags: fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0), stack: appStack },
+        bucket: "archiveReads",
+      },
+      {
+        label: "'r' string-path open of non-archive live file",
+        call: { ...goodModuleCall, path: join(probeDir, "identity.json"), isUrl: false, urlProtocol: null, stack: appStack },
+        bucket: "unexpected",
+      },
+      {
+        label: "file:// string (not URL object) lacks URL-object provenance",
+        call: { ...goodModuleCall, isUrl: false, urlProtocol: null },
+        bucket: "unexpected",
+      },
+      {
+        label: "'r' URL object with application stack (publisher dir-fsync style, non-canonical dir)",
+        call: { ...goodModuleCall, stack: appStack },
+        bucket: "unexpected",
+      },
+      {
+        label: "'r' URL object with ESM resolve frame instead of ESM load source reader",
+        call: { ...goodModuleCall, stack: appStack + "\n    at x (node:internal/modules/esm/resolve:10:1)" },
+        bucket: "unexpected",
+      },
+      {
+        label: "ESM-like record pointing at .js outside repo bin/src module roots",
+        call: { ...goodModuleCall, path: pathToFileURL(otherJsInState).href },
+        bucket: "unexpected",
+      },
+      {
+        label: "non-.js target via ESM-like record",
+        call: { ...goodModuleCall, path: pathToFileURL(join(REPO, "src", "package.json")).href },
+        bucket: "unexpected",
+      },
+      {
+        label: "numeric O_RDONLY flag instead of exact string 'r'",
+        call: { ...goodModuleCall, flags: fsConstants.O_RDONLY },
+        bucket: "unexpected",
+      },
+      {
+        label: "'rs' flag instead of exact string 'r'",
+        call: { ...goodModuleCall, flags: "rs" },
+        bucket: "unexpected",
+      },
+      {
+        label: "'r+' read-write flag",
+        call: { ...goodModuleCall, flags: "r+" },
+        bucket: "unexpected",
+      },
+      {
+        label: "'wx' temp open inside live directory",
+        call: { op: "open", path: join(probeDir, "live", "out.json.tmp-1-2"), isUrl: false, urlProtocol: null, flags: "wx", stack: appStack },
+        bucket: "tempOpens",
+      },
+      {
+        label: "'w' write open inside live directory",
+        call: { op: "open", path: join(probeDir, "live", "clobber.json"), isUrl: false, urlProtocol: null, flags: "w", stack: appStack },
+        bucket: "tempOpens",
+      },
+      {
+        label: "'w' write open to non-.tmp filename",
+        call: { op: "open", path: join(probeDir, "live", "other.json"), isUrl: false, urlProtocol: null, flags: "w", stack: appStack },
+        bucket: "tempOpens",
+      },
+      {
+        label: "hard link publication attempt",
+        call: { op: "link", from: join(probeDir, "a.tmp-1"), to: join(probeDir, "live", "out.json") },
+        bucket: "linkCalls",
+      },
+      {
+        label: "non-open/non-link filesystem operation record",
+        call: { op: "rename", path: join(probeDir, "a"), to: join(probeDir, "b") },
+        bucket: "unexpected",
+      },
+    ];
+
+    for (const { label, call, bucket } of negativeCases) {
+      const single = [call];
+      const buckets = classifyFsSpyCalls(single, { archivePath });
+      assert.equal(buckets.moduleReads.length, 0, `${label}: misclassified as module load`);
+      assert.equal(buckets[bucket].length, 1, `${label}: expected in ${bucket}`);
+      assert.equal(forbiddenSpyCalls(buckets).length, 1, `${label}: missing from forbidden set`);
+      assert.throws(() => assertNoForbiddenFsCalls(single, { archivePath }), assert.AssertionError, label);
+    }
+
+    // Mixed batch: genuine module reads pass while every injected forbidden op is still caught.
+    const mixed = [goodModuleCall, ...negativeCases.map((entry) => entry.call)];
+    const mixedBuckets = classifyFsSpyCalls(mixed, { archivePath });
+    assert.equal(mixedBuckets.moduleReads.length, 1);
+    assert.equal(forbiddenSpyCalls(mixedBuckets).length, negativeCases.length);
+    assert.throws(() => assertNoForbiddenFsCalls(mixed, { archivePath }), assert.AssertionError);
+  });
+
+  await t.test("real library spy catches actual 'r' archive reads, write/temp opens and links", () => {
+    const value = fixture(t);
+    createArchive(value);
+    const box = scratch(t);
+    const fsCjs = requireCjs("node:fs");
+    const plainWrite = join(box, "plain-write.txt");
+    const tempPath = join(box, "pub-target.json.tmp-999");
+    const linkPath = join(box, "linked.json");
+
+    const spy = instrumentLibraryFs();
+    try {
+      // Plain read-only 'r' open of archive (deliberately NOT O_NONBLOCK and NOT a URL).
+      const afd = fsCjs.openSync(value.outputPath, "r");
+      closeSync(afd);
+      const wfd = fsCjs.openSync(plainWrite, "w");
+      closeSync(wfd);
+      const xfd = fsCjs.openSync(tempPath, "wx");
+      closeSync(xfd);
+      fsCjs.linkSync(tempPath, linkPath);
+    } finally {
+      spy.restore();
+    }
+
+    const buckets = classifyFsSpyCalls(spy.calls, { archivePath: value.outputPath });
+    assert.equal(buckets.moduleReads.length, 0);
+    assert.equal(buckets.archiveReads.length, 1);
+    assert.equal(buckets.archiveReads[0].path, value.outputPath);
+    assert.equal(buckets.archiveReads[0].flags, "r");
+    assert.equal(buckets.tempOpens.length, 2);
+    assert.deepEqual(buckets.linkCalls, [{ op: "link", from: tempPath, to: linkPath }]);
+    assert.deepEqual(buckets.unexpected, []);
+    assert.throws(() => assertNoForbiddenFsCalls(spy.calls, { archivePath: value.outputPath }), assert.AssertionError);
+
+    // Real library restore syscalls are also all caught by the refusal predicate.
+    const okOut = join(box, "legit-restore.json");
+    const spy2 = instrumentLibraryFs();
+    try {
+      restoreIdentity({
+        archivePath: value.outputPath,
+        outputPath: okOut,
+        passphrase: PASS,
+        statePath: join(box, "state", "directory.json"),
+      });
+    } finally {
+      spy2.restore();
+    }
+    const b2 = classifyFsSpyCalls(spy2.calls, { archivePath: value.outputPath });
+    assert.equal(b2.archiveReads.length, 1);
+    assert.equal(b2.tempOpens.length, 1);
+    assert.equal(b2.linkCalls.length, 1);
+    assert.throws(() => assertNoForbiddenFsCalls(spy2.calls, { archivePath: value.outputPath }), assert.AssertionError);
+    assert.deepEqual(readCompleteIdentity(okOut), value.identity);
+  });
+
+  await t.test("real CLI child spy separates real ESM module loads yet catches injected forbidden ops", () => {
+    const value = fixture(t);
+    createArchive(value);
+    const spyDir = scratch(t);
+    const outDir = scratch(t);
+    const preloadPath = join(spyDir, "fs-spy-neg.cjs");
+    writeFileSync(preloadPath, FS_SPY_PRELOAD);
+    const scriptPath = join(spyDir, "forbidden-ops.mjs");
+    const modulePath = join(REPO, "src", "cliArgs.js");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { closeSync, openSync, writeFileSync, linkSync } from "node:fs";',
+        'import { pathToFileURL } from "node:url";',
+        "const archive = process.env.NEG_ARCHIVE;",
+        "const outDir = process.env.NEG_OUT_DIR;",
+        "// Forbidden plain read-only 'r' open of archive (must not be ignored).",
+        "closeSync(openSync(archive, 'r'));",
+        "// Forbidden write open and temp open.",
+        "const wfd = openSync(outDir + '/forbidden-write.txt', 'w');",
+        "writeFileSync(wfd, 'x');",
+        "closeSync(wfd);",
+        "closeSync(openSync(outDir + '/forbidden-temp.tmp-neg', 'wx'));",
+        "// Forbidden hard link.",
+        "linkSync(outDir + '/forbidden-temp.tmp-neg', outDir + '/forbidden-link.txt');",
+        "// Real ESM dynamic import AFTER spy installation -> genuine ESM-loader openSync on Node 22.",
+        "await import(pathToFileURL(process.env.NEG_MODULE_PATH).href);",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const logPath = join(spyDir, "negative-calls.json");
+    const prefix = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : "";
+    const run = spawnSync(process.execPath, [scriptPath], {
+      cwd: REPO,
+      encoding: "utf8",
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: `${prefix}--require "${preloadPath}"`,
+        PEERHAILER_TEST_FS_SPY_LOG: logPath,
+        NEG_ARCHIVE: value.outputPath,
+        NEG_OUT_DIR: outDir,
+        NEG_MODULE_PATH: modulePath,
+      },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(logPath), true, "preload did not flush negative-control spy log");
+    const rawCalls = JSON.parse(readFileSync(logPath, "utf8"));
+    const archivePath = value.outputPath;
+    // The child's own entry script lives in spyDir; allow it as an additional module root here
+    // alongside the repo's bin/ and src/ so ONLY the four injected forbidden ops remain forbidden.
+    const moduleRoots = [...MODULE_LOAD_ROOTS, spyDir];
+    const buckets = classifyFsSpyCalls(rawCalls, { archivePath, moduleRoots });
+
+    // Module-load separation: only independently identified ESM loader reads land in moduleReads.
+    assert.ok(buckets.moduleReads.every((call) => isModuleLoaderReadOpen(call, moduleRoots)));
+    if (Number(process.versions.node.split(".")[0]) >= 22) {
+      assert.ok(
+        buckets.moduleReads.some((call) => callTargetFsPath(call) === modulePath),
+        "expected dynamically imported cliArgs.js ESM-loader read to be separated",
+      );
+      assert.ok(
+        buckets.moduleReads.some((call) => callTargetFsPath(call) === scriptPath),
+        "expected ESM entry script module read on Node 22",
+      );
+      assert.equal(buckets.moduleReads.length, 2, "Node 22 ESM loader module openSync count mismatch");
+    } else {
+      assert.equal(buckets.moduleReads.length, 0, "Node 20 ESM loader should not call JS openSync");
+    }
+
+    // Forbidden archive read, temp/write opens and link are all caught despite module reads present:
+    // exactly the four injected forbidden operations and nothing else land outside moduleReads.
+    assert.equal(buckets.archiveReads.length, 1);
+    assert.equal(buckets.archiveReads[0].path, archivePath);
+    assert.equal(buckets.archiveReads[0].flags, "r");
+    assert.equal(buckets.tempOpens.length, 2);
+    assert.ok(
+      buckets.tempOpens.some((call) => call.path === join(outDir, "forbidden-write.txt") && call.flags === "w"),
+      "classifier failed to catch 'w' write open in CLI child",
+    );
+    assert.ok(
+      buckets.tempOpens.some((call) => call.path === join(outDir, "forbidden-temp.tmp-neg") && call.flags === "wx"),
+      "classifier failed to catch 'wx' temp open in CLI child",
+    );
+    assert.deepEqual(buckets.linkCalls, [
+      { op: "link", from: join(outDir, "forbidden-temp.tmp-neg"), to: join(outDir, "forbidden-link.txt") },
+    ]);
+    assert.deepEqual(buckets.unexpected, []);
+    assert.equal(forbiddenSpyCalls(buckets).length, 4);
+    assert.throws(() => assertNoForbiddenFsCalls(rawCalls, { archivePath, moduleRoots }), assert.AssertionError);
+
+    // Prove the forbidden operations really executed (non-vacuous negative control).
+    assert.equal(readFileSync(join(outDir, "forbidden-write.txt"), "utf8"), "x");
+    assert.equal(existsSync(join(outDir, "forbidden-link.txt")), true);
   });
 });
